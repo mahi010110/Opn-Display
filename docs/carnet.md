@@ -691,3 +691,32 @@ Tracer : les machines, leur adresse et les câbles. Les noms des ports
 passent au survol d'un câble et dans la fiche du switch, un lien bloqué
 garde son pointillé et un voyant ambre au port bloqué, et un clic sur un
 switch ouvre sa fiche.
+
+Le mainteneur a validé le schéma allégé et la fiche du switch (« Oui, code
+à partir de là »).
+
+## 30 novembre 2026
+
+### Les switchs et les VLAN sont codés
+
+Codé à partir des maquettes validées : les VLAN d'accès, les trunks
+802.1Q, le routage entre VLAN des deux façons (un routeur sur un trunk,
+une sous-interface par VLAN, ou un switch de niveau 3 avec une interface
+par VLAN), les ports swp1, swp2…, STP 802.1D, la fiche du switch et le
+schéma allégé. Le détail est dans [architecture.md](architecture.md),
+partie 7, et les mesures dans [mesures.md](mesures.md), partie 17.
+
+Choisi par Claude, à valider par le mainteneur : les minuteries de STP sont
+au plus court que permet 802.1D (hello 2 s, âge maximal 6 s, retard 4 s).
+Avec les valeurs par défaut (2, 20 et 15 s), un port attend 30 s avant de
+transmettre, au lancement du lab comme après une panne. Un vrai
+administrateur peut régler les mêmes valeurs, et l'IA dit les valeurs par
+défaut quand on lui parle de STP.
+
+STP marche pour de vrai dans l'environnement cloud. Les VLAN ne peuvent pas
+y tourner : ce noyau ne filtre pas les VLAN dans un pont. L'app le vérifie
+avant de lancer un lab, et le dit. Ils se vérifieront sur le PC du
+mainteneur, dont le noyau WSL2 sait le faire.
+
+Le mainteneur a demandé de tout envoyer sur main et d'écrire le README qui
+présente le projet.

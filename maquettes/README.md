@@ -73,8 +73,8 @@ idées.
 | `reglages-images` | les images : d'où elles viennent, leur place, celles qui manquent | retenu |
 | `reglages-pc` | ce que le PC sait faire, la mémoire de WSL2, la place sur le disque | retenu |
 | `reglages-affichage` | le thème et la taille du texte | retenu |
-| `lab-vlan` | un lab avec des VLAN, des trunks et un lien bloqué par STP | retenu |
-| `switch-ports` | la fiche d'un switch : ses ports, leur VLAN, leur état STP | retenu |
+| `lab-vlan` | un lab avec des VLAN, des trunks et un lien bloqué par STP | validé |
+| `switch-ports` | la fiche d'un switch : ses ports, leur VLAN, leur état STP | validé |
 
 ## L'écran du lab
 

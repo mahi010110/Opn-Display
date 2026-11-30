@@ -5,7 +5,13 @@ import { useEffect, useRef, type ReactNode } from 'react'
  * touche Échap la ferment. Le focus va sur la croix : sur une question qui
  * détruit quelque chose, la touche Entrée ne doit pas dire oui toute seule.
  */
-export function Dialogue(props: { titre: string; onFermer: () => void; pied: ReactNode; children: ReactNode }) {
+export function Dialogue(props: {
+  titre: string
+  onFermer: () => void
+  pied: ReactNode
+  children: ReactNode
+  classe?: string
+}) {
   const croix = useRef<HTMLButtonElement>(null)
   const { onFermer } = props
 
@@ -20,7 +26,12 @@ export function Dialogue(props: { titre: string; onFermer: () => void; pied: Rea
 
   return (
     <div className="oc-overlay">
-      <section className="oc-window dialogue" role="dialog" aria-modal="true" aria-label={props.titre}>
+      <section
+        className={'oc-window dialogue' + (props.classe ? ` ${props.classe}` : '')}
+        role="dialog"
+        aria-modal="true"
+        aria-label={props.titre}
+      >
         <header className="oc-window__bar oc-window__bar--accent">
           <h2 className="oc-window__title">{props.titre}</h2>
           <button ref={croix} className="oc-window__btn" aria-label="Fermer" onClick={props.onFermer}>

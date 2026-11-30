@@ -37,7 +37,10 @@ marche et peut se montrer.
    des baies. Choisie le 18 novembre 2026 pour la suite. Commencée le
    23 novembre 2026 par les switchs et les VLAN : VLAN d'accès, trunks,
    routage entre VLAN, liens en double protégés par STP, et une fiche du
-   switch pour régler ses ports en cliquant.
+   switch qui montre ses ports. Codée le 30 novembre 2026 : STP essayé pour
+   de vrai, les VLAN restent à essayer sur le PC du mainteneur. Restent
+   RSTP, l'agrégation de liens, VRRP, le NAT, la capture et la dégradation
+   des câbles, et la vue des baies.
 6. Les services et la haute disponibilité, en conteneurs : DNS, DHCP, web,
    bases de données, équilibrage de charge, redondance, supervision,
    journaux, sauvegarde.

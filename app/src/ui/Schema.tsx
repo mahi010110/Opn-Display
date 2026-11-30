@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 
-import type { EtatMachine, Lab, MachineLab, Sorte } from '../types'
+import type { EtatMachine, EtatStp, Lab, MachineLab, Sorte } from '../types'
 
 const ICONE: Record<Sorte, string> = {
   poste: 'i-poste',
@@ -18,7 +18,9 @@ const SOUS_LA_CASE = 62
 
 type Point = { x: number; y: number }
 type Etiquette = Point & { texte: string }
-type Port = Etiquette & { cote: boolean }
+/** `inverse` : le nom passe dessous, ou à gauche s'il est de côté, pour
+ * rester du côté de son câble quand deux câbles se suivent. */
+type Port = Etiquette & { cote: boolean; inverse?: boolean }
 /** Sur la ligne d'un switch, le réseau s'écrit sur la ligne s'il y a la
  * place entre deux descentes, sinon juste dessous. */
 type Bus = Etiquette & { place: 'sur' | 'dessous' | 'cote' }
@@ -31,7 +33,14 @@ interface Trace {
   points: Point[]
   reseau: Etiquette | null
   ports: Port[]
+  /** Où poser le voyant de chaque bout, de puis vers. */
+  feux: [Point, Point]
 }
+
+/** Le voyant d'un port se pose sur le câble, juste au bord de la case. */
+const AU_BORD = DEMI_CASE + 7
+/** L'écart entre deux câbles qui relient les mêmes machines. */
+const ECART_DOUBLE = 12
 
 const duReseau = (m: MachineLab) => m.sorte === 'routeur' || m.sorte === 'switch'
 
@@ -64,33 +73,72 @@ export function tracer(lab: Lab, largeur: number, hauteur: number): { traces: Tr
     return { ...enCent(debut.x + (dx * r) / longueur, debut.y + (dy * r) / longueur), cote: vertical }
   }
 
+  /** Le point à `r` pixels de `a`, vers `b`. */
+  const aupres = (a: Point, b: Point, r: number): Point => {
+    const debut = enPixels(a)
+    const fin = enPixels(b)
+    const longueur = Math.hypot(fin.x - debut.x, fin.y - debut.y) || 1
+    const k = Math.min(r, longueur / 2) / longueur
+    return enCent(debut.x + (fin.x - debut.x) * k, debut.y + (fin.y - debut.y) * k)
+  }
+
+  // Deux câbles entre les mêmes machines, comme deux liens entre deux
+  // switchs : chacun garde sa ligne, décalée de côté.
+  const paire = (cable: Lab['cables'][number]) => [cable.de.machine, cable.vers.machine].sort().join(' ')
+  const doubles = new Map<string, number>()
+  for (const cable of lab.cables) doubles.set(paire(cable), (doubles.get(paire(cable)) ?? 0) + 1)
+  const deja = new Map<string, number>()
   const bouts = lab.cables.flatMap((cable) => {
-    const de = place.get(cable.de.machine)
-    const vers = place.get(cable.vers.machine)
-    return de && vers ? [{ cable, de, vers }] : []
+    const de0 = place.get(cable.de.machine)
+    const vers0 = place.get(cable.vers.machine)
+    if (!de0 || !vers0) return []
+    const total = doubles.get(paire(cable)) ?? 1
+    const rang = deja.get(paire(cable)) ?? 0
+    deja.set(paire(cable), rang + 1)
+    if (total === 1) return [{ cable, de: de0, vers: vers0, decale: false, nx: 0, ny: 0 }]
+    const a = enPixels(de0)
+    const b = enPixels(vers0)
+    const longueur = Math.hypot(b.x - a.x, b.y - a.y) || 1
+    const decalage = (rang - (total - 1) / 2) * ECART_DOUBLE
+    const nx = (-(b.y - a.y) / longueur) * decalage
+    const ny = ((b.x - a.x) / longueur) * decalage
+    const de = { ...de0, ...enCent(a.x + nx, a.y + ny) }
+    const vers = { ...vers0, ...enCent(b.x + nx, b.y + ny) }
+    return [{ cable, de, vers, decale: true, nx, ny }]
   })
   const descentes = new Map<string, { x: number; y: number; xs: number[]; reseau: string | null }>()
-  for (const { cable, de, vers } of bouts) {
+  for (const { cable, de, vers, decale } of bouts) {
     const [sw, bas] = descend(de, vers) ? [de, vers] : descend(vers, de) ? [vers, de] : [null, null]
-    if (!sw || !bas) continue
+    if (!sw || !bas || decale) continue
     const ligne = descentes.get(sw.nom) ?? { x: sw.x, y: (sw.y + bas.y) / 2, xs: [], reseau: null }
     ligne.xs.push(bas.x)
     ligne.reseau ??= cable.reseau
     descentes.set(sw.nom, ligne)
   }
 
-  const traces = bouts.map(({ cable, de, vers }): Trace => {
-    const [sw, bas] = descend(de, vers) ? [de, vers] : descend(vers, de) ? [vers, de] : [null, null]
+  const traces = bouts.map(({ cable, de, vers, decale, nx, ny }): Trace => {
+    const [sw, bas] =
+      !decale && descend(de, vers) ? [de, vers] : !decale && descend(vers, de) ? [vers, de] : [null, null]
     if (sw && bas) {
       const y = descentes.get(sw.nom)?.y ?? (sw.y + bas.y) / 2
-      const interface_ = bas === de ? cable.de.interface : cable.vers.interface
+      const [port_sw, port_bas] =
+        bas === de ? [cable.vers.interface, cable.de.interface] : [cable.de.interface, cable.vers.interface]
       // Entre la ligne du switch et le haut de la case : le schéma du lab
       // est bas, et ce nom ne doit toucher ni l'une ni l'autre.
       const hautDeLaCase = bas.y - (DEMI_CASE * 100) / hauteur
+      const milieu = (y + hautDeLaCase) / 2
+      // Le voyant du switch se pose sur la descente de ce câble : la ligne
+      // du switch est commune à tous.
+      const feuSw = { x: bas.x, y: y + (10 * 100) / hauteur }
+      const feuBas = { x: bas.x, y: hautDeLaCase - (7 * 100) / hauteur }
       return {
         points: [sw, { x: sw.x, y }, { x: bas.x, y }, bas],
         reseau: null,
-        ports: [{ x: bas.x, y: (y + hautDeLaCase) / 2, cote: true, texte: interface_ }],
+        ports: [
+          { x: sw.x, y: (sw.y + y) / 2, cote: true, texte: port_sw },
+          { x: bas.x, y: milieu, cote: true, texte: port_bas },
+        ],
+        feux: sw === de ? [feuSw, feuBas] : [feuBas, feuSw],
       }
     }
     const entre =
@@ -106,12 +154,17 @@ export function tracer(lab: Lab, largeur: number, hauteur: number): { traces: Tr
     if (entre) {
       const y = Math.max(4, de.y - 16)
       const ecart = (vers.x - de.x) * 0.12
+      const haut = (AU_BORD * 100) / hauteur
       return {
         points: [de, { x: de.x, y }, { x: vers.x, y }, vers],
         reseau: cable.reseau ? { x: (de.x + vers.x) / 2, y, texte: cable.reseau } : null,
         ports: [
           { x: de.x + ecart, y, cote: false, texte: cable.de.interface },
           { x: vers.x - ecart, y, cote: false, texte: cable.vers.interface },
+        ],
+        feux: [
+          { x: de.x, y: Math.max(y, de.y - haut) },
+          { x: vers.x, y: Math.max(y, vers.y - haut) },
         ],
       }
     }
@@ -121,10 +174,12 @@ export function tracer(lab: Lab, largeur: number, hauteur: number): { traces: Tr
       points: [de, vers],
       reseau:
         cable.reseau && !surSaLigne ? { x: (de.x + vers.x) / 2, y: (de.y + vers.y) / 2, texte: cable.reseau } : null,
-      ports: [
-        { ...pres(de, vers), texte: cable.de.interface },
-        { ...pres(vers, de), texte: cable.vers.interface },
-      ],
+      ports: [pres(de, vers), pres(vers, de)].map((port, j) => ({
+        ...port,
+        texte: j === 0 ? cable.de.interface : cable.vers.interface,
+        inverse: port.cote ? nx < 0 : ny > 0,
+      })),
+      feux: [aupres(de, vers, AU_BORD), aupres(vers, de, AU_BORD)],
     }
   })
 
@@ -155,9 +210,21 @@ export function tracer(lab: Lab, largeur: number, hauteur: number): { traces: Tr
 }
 
 function adresses(machine: MachineLab): string {
+  const sans_masque = (adresse: string) => adresse.split('/')[0]
   return machine.interfaces
-    .flatMap((i) => (i.adresse ? [i.adresse.split('/')[0]] : []))
+    .flatMap((i) => [
+      ...(i.adresse ? [sans_masque(i.adresse)] : []),
+      ...(i.sousInterfaces ?? []).map((s) => sans_masque(s.adresse)),
+    ])
+    .concat((machine.svi ?? []).map((s) => sans_masque(s.adresse)))
     .join(' · ')
+}
+
+/** Ce que dit le voyant d'un port qui ne transmet pas. */
+const NE_TRANSMET_PAS: Partial<Record<EtatStp, string>> = {
+  bloque: 'bloqué par STP',
+  ecoute: 'STP écoute',
+  apprend: 'STP apprend les adresses',
 }
 
 /**
@@ -170,10 +237,13 @@ export function Schema(props: {
   choisie?: string | null
   onChoisir?: (machine: string) => void
   projet?: boolean
+  /** L'état STP des ports des switchs qui tournent, par « machine/port ». */
+  ports?: Map<string, EtatStp>
 }) {
   const { lab } = props
   const plan = useRef<HTMLDivElement>(null)
   const [taille, setTaille] = useState({ largeur: 950, hauteur: 245 })
+  const [survole, setSurvole] = useState<number | null>(null)
 
   useEffect(() => {
     const element = plan.current
@@ -193,17 +263,73 @@ export function Schema(props: {
     </span>
   )
 
+  /** Ce que dit un bout de câble qui ne transmet pas, ou rien. */
+  const arret = (machine: string, port: string) => {
+    const etat = props.ports?.get(`${machine}/${port}`)
+    return etat ? NE_TRANSMET_PAS[etat] : undefined
+  }
+  const bloques = lab.cables.map((cable) => [
+    arret(cable.de.machine, cable.de.interface),
+    arret(cable.vers.machine, cable.vers.interface),
+  ])
+
   return (
     <div className={props.projet ? 'plan plan--projet' : 'plan'} ref={plan}>
       <svg className="cables" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
         {traces.map((trace, i) => (
-          <polyline key={i} points={trace.points.map((p) => `${p.x},${p.y}`).join(' ')} />
+          <polyline
+            key={i}
+            className={bloques[i].some(Boolean) ? 'bloque' : undefined}
+            points={trace.points.map((p) => `${p.x},${p.y}`).join(' ')}
+          />
+        ))}
+        {traces.map((trace, i) => (
+          <polyline
+            key={`prise-${i}`}
+            className="prise"
+            points={trace.points.map((p) => `${p.x},${p.y}`).join(' ')}
+            onMouseEnter={() => setSurvole(i)}
+            onMouseLeave={() => setSurvole((avant) => (avant === i ? null : avant))}
+          />
         ))}
       </svg>
       {traces.map((trace, i) => trace.reseau && ecrire(trace.reseau, 'reseau', `reseau-${i}`))}
       {bus.map((ligne, i) => ecrire(ligne, ligne.place === 'sur' ? 'reseau' : `reseau reseau--${ligne.place}`, `bus-${i}`))}
+      {survole !== null &&
+        traces[survole]?.ports.map((port, j) =>
+          ecrire(
+            port,
+            ['port', port.cote ? 'port--cote' : '', port.inverse ? 'port--inverse' : ''].join(' ').trim(),
+            `port-${survole}-${j}`,
+          ),
+        )}
       {traces.flatMap((trace, i) =>
-        trace.ports.map((port, j) => ecrire(port, port.cote ? 'port port--cote' : 'port', `port-${i}-${j}`)),
+        trace.feux.flatMap((feu, j) => {
+          const dit = bloques[i][j]
+          if (!dit) return []
+          const cable = lab.cables[i]
+          const port = j === 0 ? cable.de.interface : cable.vers.interface
+          return [
+            <span
+              key={`feu-${i}-${j}`}
+              className="feu feu--bloque"
+              role="img"
+              aria-label={`${port}, ${dit}`}
+              title={`${port}, ${dit}`}
+              style={{ left: `${feu.x}%`, top: `${feu.y}%` }}
+            ></span>,
+          ]
+        }),
+      )}
+      {(lab.vlans?.length ?? 0) > 0 && (
+        <div className="vlans">
+          {lab.vlans?.map((vlan) => (
+            <span key={vlan.id}>
+              VLAN {vlan.id}
+              {vlan.reseau ? ` : ${vlan.reseau}` : ''}
+            </span>
+          ))}
+        </div>
       )}
       {lab.machines.map((machine) => {
         if (props.projet) {
@@ -230,7 +356,9 @@ export function Schema(props: {
             className={classes.trim()}
             style={{ left: `${machine.x}%`, top: `${machine.y}%` }}
             onClick={() => props.onChoisir?.(machine.nom)}
-            aria-label={`${machine.nom}, ${allumee ? 'en marche' : 'éteinte'}. Ouvrir son terminal`}
+            aria-label={`${machine.nom}, ${allumee ? 'en marche' : 'éteinte'}. ${
+              machine.sorte === 'switch' ? 'Ouvrir sa fiche' : 'Ouvrir son terminal'
+            }`}
           >
             <span className="machine-case">
               <i className={'ic ic-24 ' + ICONE[machine.sorte]} aria-hidden="true"></i>

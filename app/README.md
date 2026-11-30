@@ -21,11 +21,16 @@ Le code d'Opn-Display. La pile est dans
   `pannes.rs` : la pose, l'instantané du lab, les tests et le retour en
   arrière. Le catalogue du premier lab est `pannes/premier-lab.json`. Un
   lab proposé par l'IA est vérifié et placé sur le schéma dans
-  `proposition.rs`, avec l'aide de `reseau.rs` pour les adresses.
+  `proposition.rs`, avec l'aide de `reseau.rs` pour les adresses : les
+  ports des switchs, les VLAN, les trunks et les réseaux de niveau 2. Les
+  réglages de systemd-networkd de chaque machine (ponts, STP, VLAN) sont
+  écrits par `lab.rs`. Ce que les switchs qui tournent disent de leurs
+  ports (STP, VLAN, la racine) est lu par `switch.rs`.
 - `src-tauri/` : l'app de bureau. Elle expose le moteur aux écrans par ses
   commandes : `verifier_pc`, `installer`, `arreter_installation`,
   `retirer_linux`, `installer_wsl`, puis pour les labs `etat_labs`,
-  `ouvrir_lab`, `etat_lab`, `lancer_lab`, `arreter_lab`, `demarrer_machine`,
+  `ouvrir_lab`, `etat_lab`, `switchs_du_lab`, `lancer_lab`, `arreter_lab`,
+  `demarrer_machine`,
   `arreter_machine`, `remettre_a_zero`, `retirer_du_lab`, `creer_lab`,
   `supprimer_lab`, `veiller`, pour les terminaux `ouvrir_terminal`,
   `ecrire_terminal`, `redimensionner_terminal`, `fermer_terminal`, et pour

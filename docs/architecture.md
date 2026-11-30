@@ -431,3 +431,42 @@ Essayé ici dans l'app lancée pour de vrai, avec un vrai Incus et un faux
 modèle : la mémoire écrite puis relue dans la consigne, le journal, « Ajouter
 une machine » après un retrait, l'IA qui s'adapte après une panne réparée,
 et l'aide proposée au bout de 10 minutes.
+
+L'étape 5, commencée le 23 novembre 2026 par les switchs et les VLAN :
+
+- l'IA décrit les VLAN dans `proposer_un_lab` : un port de switch en accès
+  (`vlan`) ou en trunk (`vlans`), son numéro (`port`), les sous-interfaces
+  d'un routeur (`sousInterfaces`), les interfaces d'un switch de niveau 3
+  (`svi`), le modèle du switch (8, 24 ou 48 ports) et sa priorité STP ;
+- l'app vérifie le lab comme un vrai réseau (`proposition.rs`) : elle
+  calcule les réseaux de niveau 2, câble par câble et VLAN par VLAN. Un
+  trunk qui ne porte pas les mêmes VLAN des deux côtés, une sous-interface
+  sans VLAN en face, deux VLAN dans la même plage ou une passerelle hors du
+  VLAN sont refusés, avec ce qu'il faut corriger ;
+- les ports d'un switch s'appellent swp1, swp2… L'app prend un SFP+ pour un
+  switch ou un routeur en face, un port en cuivre sinon ;
+- les réglages sont des fichiers de systemd-networkd (`lab.rs`) : le pont
+  `br0` avec STP et ses minuteries, le filtrage des VLAN quand le lab en a,
+  une section `[BridgeVLAN]` par port, une interface `vlan10` par VLAN d'un
+  switch de niveau 3, une interface `eth0.10` par sous-interface d'un
+  routeur ;
+- avant de lancer un lab, l'app charge les modules du noyau (`bridge`,
+  `8021q`) et essaie de poser un pont et une interface VLAN : un noyau qui
+  ne sait pas le faire est dit avant que rien ne soit posé ;
+- la fiche d'un switch (`switch.rs`) se lit dans le switch qui tourne :
+  l'état STP de chaque port (`bridge link`), ses VLAN (`bridge vlan`), et
+  la racine (`/sys/class/net/br0/bridge`). L'écran la relit toutes les
+  3 secondes tant que le lab tourne ;
+- le schéma montre la plage de chaque VLAN en haut à gauche, un lien qui ne
+  transmet pas en pointillé avec un voyant ambre au port, et les noms des
+  ports au survol d'un câble. Un clic sur un switch ouvre sa fiche, qui
+  mène à son terminal ;
+- la consigne de l'IA dit ce que sont ces switchs, leurs commandes, les
+  minuteries de STP, ce qui ne tourne pas encore (RSTP, MSTP), et lui
+  demande de donner l'équivalent Cisco.
+
+Essayé ici avec un vrai Incus : STP élit la racine, bloque le lien en
+double, et rouvre l'autre lien quand on débranche le premier
+([mesures.md](mesures.md), partie 17). Les VLAN ne tournent pas sur ce
+noyau : leurs réglages sont vérifiés par les tests du moteur, et les écrans
+avec des réponses simulées. Ils se vérifieront sur le PC du mainteneur.

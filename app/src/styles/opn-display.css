@@ -1638,3 +1638,63 @@ button.machine {
   font-size: var(--text-13);
 }
 
+
+/* ---------- les VLAN, STP et la fiche du switch (étape 5) ---------- */
+
+/* Un lien qui ne transmet pas : il reste branché, mais rien n'y passe. */
+.cables .bloque {
+  stroke: var(--text-muted);
+  stroke-dasharray: 5 4;
+}
+/* Deux câbles qui se suivent : le nom du port reste du côté du sien. */
+.port--inverse {
+  transform: translate(-50%, 50%);
+}
+.port--cote.port--inverse {
+  transform: translate(calc(-100% - 6px), -50%);
+}
+/* La prise d'un câble pour la souris, plus large que son trait. */
+.cables .prise {
+  stroke: transparent;
+  stroke-width: 12;
+  pointer-events: stroke;
+}
+.vlans {
+  position: absolute;
+  top: var(--space-3);
+  left: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-family: var(--font-mono);
+  font-size: var(--text-11);
+  color: var(--text-muted);
+  pointer-events: none;
+}
+/* Le voyant d'un port qui ne transmet pas, comme la diode d'un vrai switch.
+   Un port qui transmet n'en montre pas : l'encre va à ce qui change. */
+.feu {
+  position: absolute;
+  width: 8px;
+  height: 8px;
+  transform: translate(-50%, -50%);
+  border: 1px solid var(--border-strong);
+}
+.feu--bloque {
+  background: var(--status-warn);
+}
+.dialogue--ports {
+  width: 760px;
+}
+.ports-tete {
+  margin-bottom: var(--space-4);
+}
+.ports td {
+  height: 38px;
+}
+.ports .libres td {
+  color: var(--text-muted);
+}
+.table .stp-bloque {
+  color: var(--status-warn);
+}

@@ -1,21 +1,29 @@
 //! Un lab que l'IA propose : ce qu'elle décrit, vérifié par l'app, puis posé
-//! sur le schéma. L'IA ne nomme ni les interfaces ni les câbles : l'app les
-//! déduit, dans l'ordre des câbles.
+//! sur le schéma. L'IA ne nomme pas les interfaces : l'app les déduit, eth0,
+//! eth1… dans l'ordre des câbles, et swp1, swp2… pour les ports d'un switch.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::Ipv4Addr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::lab::{Bout, Cable, Interface, Lab, MEMOIRE_CONTENEUR, Machine, Route, Sorte};
+use crate::lab::{
+    self, Bout, Cable, Interface, Lab, MEMOIRE_CONTENEUR, MODELES_DE_SWITCH, Machine,
+    PORTS_PAR_DEFAUT, Route, Sorte, SurVlan, VLAN_PAR_DEFAUT, VlanDuLab, VlanPort,
+};
 use crate::reseau::Adresse;
 
 /// Assez pour un lab de cours, et un schéma qui reste lisible.
 pub const MACHINES_MAX: usize = 12;
-const PORTS_MAX: usize = 16;
 const INTERFACES_MAX: usize = 8;
 /// Un nom de machine devient son nom d'hôte.
 const NOM_MAX: usize = 15;
+/// 802.1Q réserve 0 et 4095.
+const VLAN_MAX: u16 = 4094;
+/// La priorité STP se règle par pas de 4096 : les bits du dessous portent le
+/// numéro du VLAN (802.1t).
+const PAS_DE_PRIORITE: u16 = 4096;
+const PRIORITE_MAX: u16 = 61440;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -27,7 +35,7 @@ pub struct Proposition {
     pub cables: Vec<CablePropose>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct MachineProposee {
     pub nom: String,
@@ -37,14 +45,35 @@ pub struct MachineProposee {
     pub passerelle: Option<String>,
     #[serde(default)]
     pub routes: Vec<Route>,
+    /// Un switch : 8, 24 ou 48 ports en cuivre.
+    #[serde(default)]
+    pub ports: Option<u16>,
+    /// Un switch de niveau 3 : son adresse dans chaque VLAN qu'il route.
+    #[serde(default)]
+    pub svi: Vec<SurVlan>,
+    /// La priorité STP d'un switch.
+    #[serde(default)]
+    pub priorite: Option<u16>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct BoutPropose {
     pub machine: String,
     #[serde(default)]
     pub adresse: Option<String>,
+    /// Sur un switch : le numéro du port, 1 pour swp1.
+    #[serde(default)]
+    pub port: Option<u16>,
+    /// Sur un switch : le VLAN d'accès du port.
+    #[serde(default)]
+    pub vlan: Option<u16>,
+    /// Sur un switch : les VLAN d'un trunk.
+    #[serde(default)]
+    pub vlans: Vec<u16>,
+    /// Sur un routeur relié à un trunk : une sous-interface par VLAN.
+    #[serde(default)]
+    pub sous_interfaces: Vec<SurVlan>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -72,34 +101,31 @@ pub fn construire(proposition: &Proposition) -> Result<Lab, String> {
     }
     let mut machines: Vec<Machine> = Vec::new();
     for proposee in &proposition.machines {
-        let nom = proposee.nom.trim().to_string();
-        valider_nom(&nom)?;
-        if machines.iter().any(|m| m.nom == nom) {
-            return Err(format!("Deux machines s'appellent {nom}."));
-        }
-        let sorte = lire_sorte(&proposee.sorte, &nom)?;
-        machines.push(Machine {
-            nom,
-            sorte,
-            x: 0.0,
-            y: 0.0,
-            interfaces: Vec::new(),
-            routes: Vec::new(),
-            transfere: sorte == Sorte::Routeur,
-            memoire_prevue: MEMOIRE_CONTENEUR,
-        });
+        machines.push(machine(proposee, &machines)?);
     }
 
+    // Les ports demandés passent avant ceux que l'app choisit.
+    let mut reserves: HashMap<String, Vec<u16>> = HashMap::new();
+    for propose in &proposition.cables {
+        for bout in [&propose.de, &propose.vers] {
+            if let Some(port) = bout.port {
+                reserves
+                    .entry(bout.machine.trim().to_string())
+                    .or_default()
+                    .push(port);
+            }
+        }
+    }
     let mut cables = Vec::new();
     for propose in &proposition.cables {
-        if propose.de.machine.trim() == propose.vers.machine.trim() {
-            return Err(format!(
-                "Un câble relie {} à elle-même.",
-                propose.de.machine.trim()
-            ));
+        let (de, vers) = (propose.de.machine.trim(), propose.vers.machine.trim());
+        if de == vers {
+            return Err(format!("Un câble relie {de} à elle-même."));
         }
-        let de = brancher(&mut machines, &propose.de)?;
-        let vers = brancher(&mut machines, &propose.vers)?;
+        let sorte = |nom: &str| machines.iter().find(|m| m.nom == nom).map(|m| m.sorte);
+        let (sorte_de, sorte_vers) = (sorte(de), sorte(vers));
+        let de = brancher(&mut machines, &propose.de, sorte_vers, &reserves)?;
+        let vers = brancher(&mut machines, &propose.vers, sorte_de, &reserves)?;
         cables.push(Cable {
             de,
             vers,
@@ -107,13 +133,10 @@ pub fn construire(proposition: &Proposition) -> Result<Lab, String> {
         });
     }
     adresses_uniques(&machines)?;
-    let reseaux = reseaux(&machines, &cables)?;
+    let mut domaines = Domaines::calculer(&machines, &cables)?;
+    let vlans = !vlans_utilises(&machines).is_empty();
     for cable in &mut cables {
-        cable.reseau = reseaux
-            .get(&(cable.de.machine.clone(), cable.de.interface.clone()))
-            .copied()
-            .flatten()
-            .map(|r| r.to_string());
+        cable.reseau = domaines.etiquette(&machines, cable, vlans);
     }
 
     for proposee in &proposition.machines {
@@ -124,18 +147,9 @@ pub fn construire(proposition: &Proposition) -> Result<Lab, String> {
             .map(str::trim)
             .filter(|p| !p.is_empty());
         if let Some(passerelle) = passerelle {
-            let ip = passerelle_valide(&machines, &reseaux, nom, passerelle, "La passerelle")?;
-            let machine = machines.iter_mut().find(|m| m.nom == nom);
-            if let Some(interface) = machine.and_then(|m| {
-                m.interfaces.iter_mut().find(|i| {
-                    i.adresse
-                        .as_deref()
-                        .and_then(Adresse::lire)
-                        .is_some_and(|a| a.contient(ip))
-                })
-            }) {
-                interface.passerelle = Some(ip.to_string());
-            }
+            let (ip, lieu) =
+                domaines.passerelle_valide(&machines, nom, passerelle, "La passerelle")?;
+            poser_la_passerelle(&mut machines, nom, &lieu, ip);
         }
         let mut routes = Vec::new();
         for route in &proposee.routes {
@@ -151,9 +165,8 @@ pub fn construire(proposition: &Proposition) -> Result<Lab, String> {
                     destination.reseau()
                 ));
             }
-            let ip = passerelle_valide(
+            let (ip, _) = domaines.passerelle_valide(
                 &machines,
-                &reseaux,
                 nom,
                 route.passerelle.trim(),
                 "La passerelle d'une route",
@@ -168,6 +181,7 @@ pub fn construire(proposition: &Proposition) -> Result<Lab, String> {
         }
     }
 
+    let legende = domaines.legende(&machines);
     placer(&mut machines, &cables);
     Ok(Lab {
         id: String::new(),
@@ -175,20 +189,77 @@ pub fn construire(proposition: &Proposition) -> Result<Lab, String> {
         machines,
         cables,
         numero: 0,
+        vlans: legende,
+    })
+}
+
+fn machine(proposee: &MachineProposee, deja: &[Machine]) -> Result<Machine, String> {
+    let nom = proposee.nom.trim().to_string();
+    valider_nom(&nom)?;
+    if deja.iter().any(|m| m.nom == nom) {
+        return Err(format!("Deux machines s'appellent {nom}."));
+    }
+    let sorte = lire_sorte(&proposee.sorte, &nom)?;
+    let switch = sorte == Sorte::Switch;
+    if !switch
+        && (proposee.ports.is_some() || !proposee.svi.is_empty() || proposee.priorite.is_some())
+    {
+        return Err(format!(
+            "{nom} n'est pas un switch : ports, svi et priorite ne vont qu'aux switchs."
+        ));
+    }
+    if let Some(ports) = proposee.ports
+        && !MODELES_DE_SWITCH.contains(&ports)
+    {
+        return Err(format!(
+            "{nom} : un switch a 8, 24 ou 48 ports en cuivre, pas {ports}."
+        ));
+    }
+    if let Some(priorite) = proposee.priorite
+        && (priorite % PAS_DE_PRIORITE != 0 || priorite > PRIORITE_MAX)
+    {
+        return Err(format!(
+            "La priorité STP de {nom}, {priorite}, se règle par pas de {PAS_DE_PRIORITE}, de 0 à {PRIORITE_MAX}."
+        ));
+    }
+    let mut svi: Vec<SurVlan> = Vec::new();
+    for propose in &proposee.svi {
+        let vlan = valider_vlan(propose.vlan, &nom)?;
+        if svi.iter().any(|s| s.vlan == vlan) {
+            return Err(format!("{nom} a deux interfaces dans le VLAN {vlan}."));
+        }
+        svi.push(SurVlan {
+            vlan,
+            adresse: lire_adresse(&propose.adresse, &nom)?,
+            passerelle: None,
+        });
+    }
+    Ok(Machine {
+        transfere: sorte == Sorte::Routeur || !svi.is_empty(),
+        nom,
+        sorte,
+        x: 0.0,
+        y: 0.0,
+        interfaces: Vec::new(),
+        routes: Vec::new(),
+        memoire_prevue: MEMOIRE_CONTENEUR,
+        ports: switch.then(|| proposee.ports.unwrap_or(PORTS_PAR_DEFAUT)),
+        svi,
+        priorite_stp: proposee.priorite,
     })
 }
 
 /// Retire une machine du lab proposé, avec ses câbles, les ports qu'ils
-/// prenaient en face, et les passerelles qui passaient par elle.
+/// prenaient en face, et les passerelles et les routes qui passaient par
+/// elle.
 pub fn retirer(lab: &Lab, nom: &str) -> Lab {
     let mut lab = lab.clone();
     let partantes: Vec<Ipv4Addr> = lab
         .machines
         .iter()
         .filter(|m| m.nom == nom)
-        .flat_map(|m| &m.interfaces)
-        .filter_map(|i| i.adresse.as_deref().and_then(Adresse::lire))
-        .map(|a| a.ip)
+        .flat_map(adresses_de)
+        .map(|(_, a)| a.ip)
         .collect();
     let (partis, restes): (Vec<Cable>, Vec<Cable>) = lab
         .cables
@@ -205,12 +276,25 @@ pub fn retirer(lab: &Lab, nom: &str) -> Lab {
                     .any(|b| b.machine == machine.nom && b.interface == i.nom)
             })
         });
-        for interface in &mut machine.interfaces {
-            if interface.passerelle.as_deref().is_some_and(passe_par_elle) {
-                interface.passerelle = None;
+        let passerelles = machine.interfaces.iter_mut().flat_map(|i| {
+            std::iter::once(&mut i.passerelle)
+                .chain(i.sous_interfaces.iter_mut().map(|s| &mut s.passerelle))
+        });
+        for passerelle in passerelles.chain(machine.svi.iter_mut().map(|s| &mut s.passerelle)) {
+            if passerelle.as_deref().is_some_and(passe_par_elle) {
+                *passerelle = None;
             }
         }
         machine.routes.retain(|r| !passe_par_elle(&r.passerelle));
+    }
+    match Domaines::calculer(&lab.machines, &lab.cables) {
+        Ok(mut domaines) => lab.vlans = domaines.legende(&lab.machines),
+        // Retirer un switch du milieu coupe un VLAN en deux : le lab devient
+        // faux, et l'IA le corrigera en repartant de lui.
+        Err(_) => {
+            let utilises = vlans_utilises(&lab.machines);
+            lab.vlans.retain(|v| utilises.contains(&v.id));
+        }
     }
     placer(&mut lab.machines, &lab.cables);
     lab
@@ -219,16 +303,28 @@ pub fn retirer(lab: &Lab, nom: &str) -> Lab {
 /// Le lab proposé, écrit comme l'IA l'écrit, pour qu'elle reparte de ce que
 /// voit l'utilisateur : il a pu retirer des machines depuis.
 pub fn en_proposition(lab: &Lab) -> Proposition {
-    let adresse = |bout: &Bout| {
-        lab.machines
-            .iter()
-            .find(|m| m.nom == bout.machine)
-            .and_then(|m| m.interfaces.iter().find(|i| i.nom == bout.interface))
-            .and_then(|i| i.adresse.clone())
+    let sans_passerelle = |s: &SurVlan| SurVlan {
+        passerelle: None,
+        ..s.clone()
     };
-    let propose = |bout: &Bout| BoutPropose {
-        machine: bout.machine.clone(),
-        adresse: adresse(bout),
+    let propose = |bout: &Bout| {
+        let machine = lab.machines.iter().find(|m| m.nom == bout.machine);
+        let interface = machine.and_then(|m| m.interfaces.iter().find(|i| i.nom == bout.interface));
+        let switch = machine.is_some_and(|m| m.sorte == Sorte::Switch);
+        let vlan = interface.and_then(|i| i.vlan.as_ref());
+        BoutPropose {
+            machine: bout.machine.clone(),
+            adresse: interface.and_then(|i| i.adresse.clone()),
+            port: switch.then(|| lab::numero_de_port(&bout.interface)).flatten(),
+            vlan: match vlan {
+                Some(VlanPort::Acces { vlan }) => Some(*vlan),
+                _ => None,
+            },
+            vlans: VlanPort::etiquetes(vlan).to_vec(),
+            sous_interfaces: interface
+                .map(|i| i.sous_interfaces.iter().map(sans_passerelle).collect())
+                .unwrap_or_default(),
+        }
     };
     Proposition {
         nom: lab.nom.clone(),
@@ -238,8 +334,19 @@ pub fn en_proposition(lab: &Lab) -> Proposition {
             .map(|m| MachineProposee {
                 nom: m.nom.clone(),
                 sorte: m.sorte.mot().into(),
-                passerelle: m.interfaces.iter().find_map(|i| i.passerelle.clone()),
+                passerelle: m
+                    .interfaces
+                    .iter()
+                    .flat_map(|i| {
+                        std::iter::once(&i.passerelle)
+                            .chain(i.sous_interfaces.iter().map(|s| &s.passerelle))
+                    })
+                    .chain(m.svi.iter().map(|s| &s.passerelle))
+                    .find_map(|p| p.clone()),
                 routes: m.routes.clone(),
+                ports: m.ports,
+                svi: m.svi.iter().map(sans_passerelle).collect(),
+                priorite: m.priorite_stp,
             })
             .collect(),
         cables: lab
@@ -288,53 +395,174 @@ fn lire_sorte(texte: &str, machine: &str) -> Result<Sorte, String> {
     }
 }
 
-fn brancher(machines: &mut [Machine], bout: &BoutPropose) -> Result<Bout, String> {
+fn valider_vlan(vlan: u16, machine: &str) -> Result<u16, String> {
+    if (1..=VLAN_MAX).contains(&vlan) {
+        Ok(vlan)
+    } else {
+        Err(format!(
+            "{machine} : le VLAN {vlan} n'existe pas, un VLAN va de 1 à {VLAN_MAX}."
+        ))
+    }
+}
+
+/// Une adresse avec son masque, ni celle du réseau ni celle de diffusion.
+fn lire_adresse(texte: &str, machine: &str) -> Result<String, String> {
+    let texte = texte.trim();
+    let lue = Adresse::lire(texte).ok_or_else(|| {
+        format!("{texte}, sur {machine}, n'est pas une adresse avec son masque, comme 10.0.1.10/24.")
+    })?;
+    if !(8..=30).contains(&lue.masque) {
+        return Err(format!(
+            "Le masque de {texte}, sur {machine}, doit aller de /8 à /30."
+        ));
+    }
+    if lue.reservee() {
+        return Err(format!(
+            "{texte}, sur {machine}, est l'adresse du réseau ou celle de diffusion : prends-en une autre."
+        ));
+    }
+    Ok(lue.to_string())
+}
+
+/// Le premier port libre d'un switch : un SFP+ pour un autre switch ou un
+/// routeur, comme les liaisons montantes d'un vrai switch, un port en
+/// cuivre pour un poste ou un serveur.
+fn port_libre(machine: &Machine, autre: Option<Sorte>, reserves: &[u16]) -> Option<u16> {
+    let cuivre = machine.ports_cuivre();
+    let tous = cuivre + machine.ports_sfp();
+    let liaison = matches!(autre, Some(Sorte::Switch | Sorte::Routeur));
+    let ordre: Vec<u16> = if liaison {
+        (cuivre + 1..=tous).chain(1..=cuivre).collect()
+    } else {
+        (1..=tous).collect()
+    };
+    ordre.into_iter().find(|&n| {
+        !reserves.contains(&n)
+            && !machine
+                .interfaces
+                .iter()
+                .any(|i| lab::numero_de_port(&i.nom) == Some(n))
+    })
+}
+
+fn brancher(
+    machines: &mut [Machine],
+    bout: &BoutPropose,
+    autre: Option<Sorte>,
+    reserves: &HashMap<String, Vec<u16>>,
+) -> Result<Bout, String> {
     let nom = bout.machine.trim();
     let machine = machines
         .iter_mut()
         .find(|m| m.nom == nom)
         .ok_or_else(|| format!("Un câble mène à {nom}, qui n'est pas dans le lab."))?;
-    let switch = machine.sorte == Sorte::Switch;
-    let maximum = if switch { PORTS_MAX } else { INTERFACES_MAX };
-    if machine.interfaces.len() >= maximum {
-        return Err(format!("{nom} a trop de câbles : {maximum} au plus."));
-    }
-    let texte = bout
+    let adresse = bout
         .adresse
         .as_deref()
         .map(str::trim)
         .filter(|a| !a.is_empty());
-    let adresse = match texte {
-        Some(texte) if switch => {
+    if machine.sorte == Sorte::Switch {
+        if let Some(adresse) = adresse {
             return Err(format!(
-                "Un switch n'a pas d'adresse : retire {texte} de {nom}."
+                "Un port de switch n'a pas d'adresse : retire {adresse} de {nom}. Pour router entre \
+                 les VLAN, donne-lui des svi."
             ));
         }
-        Some(texte) => {
-            let lue = Adresse::lire(texte).ok_or_else(|| {
-                format!(
-                    "{texte}, sur {nom}, n'est pas une adresse avec son masque, comme 10.0.1.10/24."
-                )
-            })?;
-            if !(8..=30).contains(&lue.masque) {
-                return Err(format!(
-                    "Le masque de {texte}, sur {nom}, doit aller de /8 à /30."
-                ));
-            }
-            if lue.reservee() {
-                return Err(format!(
-                    "{texte}, sur {nom}, est l'adresse du réseau ou celle de diffusion : prends-en une autre."
-                ));
-            }
-            Some(lue.to_string())
+        if !bout.sous_interfaces.is_empty() {
+            return Err(format!(
+                "Un port de switch n'a pas de sous-interface : sur {nom}, c'est un trunk, avec vlans."
+            ));
         }
-        None => None,
-    };
+        let tous = machine.ports_cuivre() + machine.ports_sfp();
+        let numero = match bout.port {
+            Some(numero) => {
+                if machine.type_de_port(numero).is_none() {
+                    return Err(format!(
+                        "{nom} n'a pas de port swp{numero} : ses ports vont de swp1 à swp{tous}."
+                    ));
+                }
+                if machine
+                    .interfaces
+                    .iter()
+                    .any(|i| lab::numero_de_port(&i.nom) == Some(numero))
+                {
+                    return Err(format!("swp{numero} de {nom} a déjà un câble."));
+                }
+                numero
+            }
+            None => {
+                let reserves = reserves.get(nom).map(Vec::as_slice).unwrap_or_default();
+                port_libre(machine, autre, reserves)
+                    .ok_or_else(|| format!("{nom} n'a plus de port libre : {tous} au plus."))?
+            }
+        };
+        let vlan = match (bout.vlan, bout.vlans.is_empty()) {
+            (Some(_), false) => {
+                return Err(format!(
+                    "Un port de {nom} est soit en accès (vlan), soit en trunk (vlans), pas les deux."
+                ));
+            }
+            (Some(vlan), true) => {
+                let vlan = valider_vlan(vlan, nom)?;
+                (vlan != VLAN_PAR_DEFAUT).then_some(VlanPort::Acces { vlan })
+            }
+            (None, false) => {
+                let mut vlans = Vec::new();
+                for &vlan in &bout.vlans {
+                    if valider_vlan(vlan, nom)? == VLAN_PAR_DEFAUT {
+                        return Err(format!(
+                            "Le VLAN 1 passe déjà sans étiquette sur un trunk : retire-le des vlans de {nom}."
+                        ));
+                    }
+                    vlans.push(vlan);
+                }
+                vlans.sort_unstable();
+                vlans.dedup();
+                Some(VlanPort::Trunk { vlans })
+            }
+            (None, true) => None,
+        };
+        let interface = lab::nom_de_port(numero);
+        machine.interfaces.push(Interface {
+            nom: interface.clone(),
+            vlan,
+            ..Interface::default()
+        });
+        return Ok(Bout {
+            machine: machine.nom.clone(),
+            interface,
+        });
+    }
+
+    if bout.port.is_some() || bout.vlan.is_some() || !bout.vlans.is_empty() {
+        return Err(format!(
+            "port, vlan et vlans se donnent du côté du switch, pas de {nom}."
+        ));
+    }
+    if machine.interfaces.len() >= INTERFACES_MAX {
+        return Err(format!("{nom} a trop de câbles : {INTERFACES_MAX} au plus."));
+    }
+    let adresse = adresse.map(|a| lire_adresse(a, nom)).transpose()?;
     let interface = format!("eth{}", machine.interfaces.len());
+    let mut sous_interfaces: Vec<SurVlan> = Vec::new();
+    for propose in &bout.sous_interfaces {
+        let vlan = valider_vlan(propose.vlan, nom)?;
+        if sous_interfaces.iter().any(|s| s.vlan == vlan) {
+            return Err(format!(
+                "{nom} a deux sous-interfaces {interface}.{vlan}."
+            ));
+        }
+        sous_interfaces.push(SurVlan {
+            vlan,
+            adresse: lire_adresse(&propose.adresse, nom)?,
+            passerelle: None,
+        });
+    }
     machine.interfaces.push(Interface {
         nom: interface.clone(),
         adresse,
-        passerelle: None,
+        sous_interfaces,
+        ..Interface::default()
     });
     Ok(Bout {
         machine: machine.nom.clone(),
@@ -342,184 +570,446 @@ fn brancher(machines: &mut [Machine], bout: &BoutPropose) -> Result<Bout, String
     })
 }
 
-fn adresses_uniques(machines: &[Machine]) -> Result<(), String> {
-    let mut vues: HashMap<Ipv4Addr, &str> = HashMap::new();
+/// Les VLAN que le lab emploie, le VLAN 1 compris s'il est réglé à la main.
+pub fn vlans_utilises(machines: &[Machine]) -> BTreeSet<u16> {
+    let mut vlans = BTreeSet::new();
+    for machine in machines {
+        vlans.extend(machine.svi.iter().map(|s| s.vlan));
+        for interface in &machine.interfaces {
+            vlans.extend(interface.sous_interfaces.iter().map(|s| s.vlan));
+            match &interface.vlan {
+                Some(VlanPort::Acces { vlan }) => {
+                    vlans.insert(*vlan);
+                }
+                Some(VlanPort::Trunk { vlans: portes }) => vlans.extend(portes),
+                None => {}
+            }
+        }
+    }
+    vlans
+}
+
+/// Là où une adresse prend place dans le réseau de niveau 2.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+enum Lieu {
+    /// Le VLAN d'un switch : ses ports dans ce VLAN, et son svi.
+    Vlan(String, u16),
+    /// Ce qui passe sans étiquette par l'interface d'une machine.
+    Interface(String, String),
+    /// Une sous-interface : machine, interface, VLAN.
+    Sous(String, String, u16),
+}
+
+/// Une adresse du lab, là où elle est.
+struct Point<'a> {
+    machine: &'a Machine,
+    lieu: Lieu,
+    adresse: Adresse,
+}
+
+/// Les adresses d'une machine, et le nom de l'interface qui porte chacune.
+fn adresses_de(machine: &Machine) -> Vec<(String, Adresse)> {
+    let mut adresses = Vec::new();
+    for interface in &machine.interfaces {
+        if let Some(a) = interface.adresse.as_deref().and_then(Adresse::lire) {
+            adresses.push((interface.nom.clone(), a));
+        }
+        for sous in &interface.sous_interfaces {
+            if let Some(a) = Adresse::lire(&sous.adresse) {
+                adresses.push((sous.nom(Some(&interface.nom)), a));
+            }
+        }
+    }
+    for svi in &machine.svi {
+        if let Some(a) = Adresse::lire(&svi.adresse) {
+            adresses.push((svi.nom(None), a));
+        }
+    }
+    adresses
+}
+
+fn points(machines: &[Machine]) -> Vec<Point<'_>> {
+    let mut points = Vec::new();
     for machine in machines {
         for interface in &machine.interfaces {
-            if let Some(adresse) = interface.adresse.as_deref().and_then(Adresse::lire)
-                && let Some(autre) = vues.insert(adresse.ip, &machine.nom)
-            {
-                return Err(format!(
-                    "{} est donnée deux fois, à {autre} et à {}.",
-                    adresse.ip, machine.nom
-                ));
+            if let Some(a) = interface.adresse.as_deref().and_then(Adresse::lire) {
+                points.push(Point {
+                    machine,
+                    lieu: Lieu::Interface(machine.nom.clone(), interface.nom.clone()),
+                    adresse: a,
+                });
             }
+            for sous in &interface.sous_interfaces {
+                if let Some(a) = Adresse::lire(&sous.adresse) {
+                    points.push(Point {
+                        machine,
+                        lieu: Lieu::Sous(machine.nom.clone(), interface.nom.clone(), sous.vlan),
+                        adresse: a,
+                    });
+                }
+            }
+        }
+        for svi in &machine.svi {
+            if let Some(a) = Adresse::lire(&svi.adresse) {
+                points.push(Point {
+                    machine,
+                    lieu: Lieu::Vlan(machine.nom.clone(), svi.vlan),
+                    adresse: a,
+                });
+            }
+        }
+    }
+    points
+}
+
+fn adresses_uniques(machines: &[Machine]) -> Result<(), String> {
+    let mut vues: HashMap<Ipv4Addr, &str> = HashMap::new();
+    for point in points(machines) {
+        if let Some(autre) = vues.insert(point.adresse.ip, &point.machine.nom) {
+            return Err(format!(
+                "{} est donnée deux fois, à {autre} et à {}.",
+                point.adresse.ip, point.machine.nom
+            ));
         }
     }
     Ok(())
 }
 
-type Prise = (String, String);
+/// Range une passerelle là où elle sert : l'interface, la sous-interface ou
+/// le svi dont le réseau la contient.
+fn poser_la_passerelle(machines: &mut [Machine], nom: &str, lieu: &Lieu, ip: Ipv4Addr) {
+    let Some(machine) = machines.iter_mut().find(|m| m.nom == nom) else {
+        return;
+    };
+    let passerelle = Some(ip.to_string());
+    match lieu {
+        Lieu::Interface(_, interface) => {
+            if let Some(i) = machine.interfaces.iter_mut().find(|i| &i.nom == interface) {
+                i.passerelle = passerelle;
+            }
+        }
+        Lieu::Sous(_, interface, vlan) => {
+            if let Some(s) = machine
+                .interfaces
+                .iter_mut()
+                .filter(|i| &i.nom == interface)
+                .flat_map(|i| i.sous_interfaces.iter_mut())
+                .find(|s| s.vlan == *vlan)
+            {
+                s.passerelle = passerelle;
+            }
+        }
+        Lieu::Vlan(_, vlan) => {
+            if let Some(s) = machine.svi.iter_mut().find(|s| s.vlan == *vlan) {
+                s.passerelle = passerelle;
+            }
+        }
+    }
+}
 
-/// Le réseau de chaque prise (machine, interface). Un câble relie ses deux
-/// bouts dans un même réseau, et un switch y met tous ses ports. Toutes les
-/// adresses d'un réseau doivent y être, et deux réseaux séparés ne
-/// partagent pas la même plage.
-fn reseaux(
-    machines: &[Machine],
-    cables: &[Cable],
-) -> Result<HashMap<Prise, Option<Adresse>>, String> {
-    let prises: Vec<Prise> = machines
-        .iter()
-        .flat_map(|m| m.interfaces.iter().map(|i| (m.nom.clone(), i.nom.clone())))
-        .collect();
-    let rang: HashMap<&Prise, usize> = prises.iter().enumerate().map(|(r, p)| (p, r)).collect();
-    let mut parent: Vec<usize> = (0..prises.len()).collect();
-    fn chef(parent: &mut [usize], i: usize) -> usize {
-        let mut i = i;
-        while parent[i] != i {
-            parent[i] = parent[parent[i]];
-            i = parent[i];
+/// Les réseaux de niveau 2 du lab : un câble relie ses deux bouts, un switch
+/// relie ses ports d'un même VLAN, et un trunk relie le même VLAN des deux
+/// côtés. Toutes les adresses d'un réseau doivent y être, et deux réseaux
+/// séparés ne partagent pas la même plage.
+struct Domaines {
+    rang: HashMap<Lieu, usize>,
+    parent: Vec<usize>,
+    plages: HashMap<usize, Adresse>,
+}
+
+impl Domaines {
+    fn calculer(machines: &[Machine], cables: &[Cable]) -> Result<Domaines, String> {
+        let mut domaines = Domaines {
+            rang: HashMap::new(),
+            parent: Vec::new(),
+            plages: HashMap::new(),
+        };
+        for cable in cables {
+            domaines.relier(machines, cable)?;
+        }
+        // Pour chaque réseau : sa plage, et la première machine qui l'a donnée.
+        let mut premieres: HashMap<usize, &str> = HashMap::new();
+        for point in points(machines) {
+            let groupe = domaines.groupe(&point.lieu);
+            match domaines.plages.get(&groupe) {
+                Some(plage) if *plage != point.adresse.reseau() => {
+                    return Err(format!(
+                        "{} et {} sont dans le même réseau, mais {} n'est pas dans {plage}.",
+                        premieres[&groupe], point.machine.nom, point.adresse
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    domaines.plages.insert(groupe, point.adresse.reseau());
+                    premieres.insert(groupe, &point.machine.nom);
+                }
+            }
+        }
+        let mut vues: Vec<Adresse> = Vec::new();
+        for plage in domaines.plages.values() {
+            if vues.contains(plage) {
+                return Err(format!(
+                    "Deux réseaux séparés utilisent {plage} : donne une autre plage à l'un des deux. \
+                     Deux VLAN différents sont deux réseaux séparés."
+                ));
+            }
+            vues.push(*plage);
+        }
+        Ok(domaines)
+    }
+
+    fn groupe(&mut self, lieu: &Lieu) -> usize {
+        let rang = match self.rang.get(lieu) {
+            Some(&rang) => rang,
+            None => {
+                let rang = self.parent.len();
+                self.parent.push(rang);
+                self.rang.insert(lieu.clone(), rang);
+                rang
+            }
+        };
+        let mut i = rang;
+        while self.parent[i] != i {
+            self.parent[i] = self.parent[self.parent[i]];
+            i = self.parent[i];
         }
         i
     }
-    let mut unir = |a: usize, b: usize| {
-        let (a, b) = (chef(&mut parent, a), chef(&mut parent, b));
-        parent[a] = b;
-    };
-    for cable in cables {
-        let de = rang[&(cable.de.machine.clone(), cable.de.interface.clone())];
-        let vers = rang[&(cable.vers.machine.clone(), cable.vers.interface.clone())];
-        unir(de, vers);
-    }
-    for machine in machines.iter().filter(|m| m.sorte == Sorte::Switch) {
-        let ports: Vec<usize> = machine
-            .interfaces
-            .iter()
-            .map(|i| rang[&(machine.nom.clone(), i.nom.clone())])
-            .collect();
-        for paire in ports.windows(2) {
-            unir(paire[0], paire[1]);
-        }
+
+    fn unir(&mut self, a: &Lieu, b: &Lieu) {
+        let (a, b) = (self.groupe(a), self.groupe(b));
+        self.parent[a] = b;
     }
 
-    // Pour chaque réseau : sa plage, et la première machine qui l'a donnée.
-    let mut plages: HashMap<usize, (Adresse, &str)> = HashMap::new();
-    for (r, (machine, interface)) in prises.iter().enumerate() {
-        let adresse = machines
-            .iter()
-            .find(|m| &m.nom == machine)
-            .and_then(|m| m.interfaces.iter().find(|i| &i.nom == interface))
-            .and_then(|i| i.adresse.as_deref())
-            .and_then(Adresse::lire);
-        let Some(adresse) = adresse else { continue };
-        let groupe = chef(&mut parent, r);
-        match plages.get(&groupe) {
-            Some((plage, autre)) if *plage != adresse.reseau() => {
-                return Err(format!(
-                    "{autre} et {machine} sont dans le même réseau, mais {} n'est pas dans {plage}.",
-                    adresse
-                ));
+    fn reseau(&mut self, lieu: &Lieu) -> Option<Adresse> {
+        let groupe = self.groupe(lieu);
+        self.plages.get(&groupe).copied()
+    }
+
+    fn relier(&mut self, machines: &[Machine], cable: &Cable) -> Result<(), String> {
+        let trouver = |bout: &Bout| {
+            let machine = machines.iter().find(|m| m.nom == bout.machine)?;
+            let interface = machine.interfaces.iter().find(|i| i.nom == bout.interface)?;
+            Some((machine, interface))
+        };
+        let (Some((ma, ia)), Some((mb, ib))) = (trouver(&cable.de), trouver(&cable.vers)) else {
+            return Ok(());
+        };
+        match (ma.sorte == Sorte::Switch, mb.sorte == Sorte::Switch) {
+            (false, false) => {
+                self.unir(
+                    &Lieu::Interface(ma.nom.clone(), ia.nom.clone()),
+                    &Lieu::Interface(mb.nom.clone(), ib.nom.clone()),
+                );
+                for (m, i, autre_m, autre_i) in [(ma, ia, mb, ib), (mb, ib, ma, ia)] {
+                    for sous in &i.sous_interfaces {
+                        if !autre_i.sous_interfaces.iter().any(|s| s.vlan == sous.vlan) {
+                            return Err(format!(
+                                "La sous-interface {} de {} n'a personne en face : {} n'a pas de \
+                                 sous-interface dans le VLAN {}.",
+                                sous.nom(Some(&i.nom)),
+                                m.nom,
+                                autre_m.nom,
+                                sous.vlan
+                            ));
+                        }
+                        self.unir(
+                            &Lieu::Sous(m.nom.clone(), i.nom.clone(), sous.vlan),
+                            &Lieu::Sous(autre_m.nom.clone(), autre_i.nom.clone(), sous.vlan),
+                        );
+                    }
+                }
             }
-            Some(_) => {}
-            None => {
-                plages.insert(groupe, (adresse.reseau(), machine));
+            (true, true) => {
+                let mode = |i: &Interface| match i.vlan {
+                    Some(VlanPort::Trunk { .. }) => "trunk",
+                    _ => "accès",
+                };
+                let quoi = format!(
+                    "Le câble entre {} {} et {} {}",
+                    ma.nom, ia.nom, mb.nom, ib.nom
+                );
+                if mode(ia) != mode(ib) {
+                    return Err(format!(
+                        "{quoi} a un trunk d'un côté et un port d'accès de l'autre : règle les deux \
+                         bouts pareil."
+                    ));
+                }
+                let (ua, ub) = (
+                    VlanPort::sans_etiquette(ia.vlan.as_ref()),
+                    VlanPort::sans_etiquette(ib.vlan.as_ref()),
+                );
+                if ua != ub {
+                    return Err(format!(
+                        "{quoi} n'a pas le même VLAN des deux côtés ({ua} et {ub})."
+                    ));
+                }
+                let (ta, tb) = (
+                    VlanPort::etiquetes(ia.vlan.as_ref()),
+                    VlanPort::etiquetes(ib.vlan.as_ref()),
+                );
+                if ta != tb {
+                    return Err(format!(
+                        "{quoi} est un trunk qui ne porte pas les mêmes VLAN des deux côtés."
+                    ));
+                }
+                self.unir(
+                    &Lieu::Vlan(ma.nom.clone(), ua),
+                    &Lieu::Vlan(mb.nom.clone(), ub),
+                );
+                for &vlan in ta {
+                    self.unir(
+                        &Lieu::Vlan(ma.nom.clone(), vlan),
+                        &Lieu::Vlan(mb.nom.clone(), vlan),
+                    );
+                }
+            }
+            _ => {
+                let ((m, i), (switch, port)) = if ma.sorte == Sorte::Switch {
+                    ((mb, ib), (ma, ia))
+                } else {
+                    ((ma, ia), (mb, ib))
+                };
+                self.unir(
+                    &Lieu::Interface(m.nom.clone(), i.nom.clone()),
+                    &Lieu::Vlan(
+                        switch.nom.clone(),
+                        VlanPort::sans_etiquette(port.vlan.as_ref()),
+                    ),
+                );
+                let portes = VlanPort::etiquetes(port.vlan.as_ref());
+                for sous in &i.sous_interfaces {
+                    if !portes.contains(&sous.vlan) {
+                        return Err(format!(
+                            "La sous-interface {} de {} arrive sur {} de {}, qui ne porte pas le \
+                             VLAN {} : fais-en un trunk qui le porte.",
+                            sous.nom(Some(&i.nom)),
+                            m.nom,
+                            port.nom,
+                            switch.nom,
+                            sous.vlan
+                        ));
+                    }
+                    self.unir(
+                        &Lieu::Sous(m.nom.clone(), i.nom.clone(), sous.vlan),
+                        &Lieu::Vlan(switch.nom.clone(), sous.vlan),
+                    );
+                }
             }
         }
+        Ok(())
     }
-    let mut vues: Vec<Adresse> = Vec::new();
-    for (plage, _) in plages.values() {
-        if vues.contains(plage) {
+
+    /// Une passerelle doit être l'adresse d'un routeur, ou d'un switch de
+    /// niveau 3, branché dans un réseau de la machine. Rend l'adresse, et
+    /// l'endroit de la machine qui y mène.
+    fn passerelle_valide(
+        &mut self,
+        machines: &[Machine],
+        nom: &str,
+        texte: &str,
+        quoi: &str,
+    ) -> Result<(Ipv4Addr, Lieu), String> {
+        let ip: Ipv4Addr = texte
+            .parse()
+            .map_err(|_| format!("{quoi} de {nom}, {texte}, n'est pas une adresse IPv4."))?;
+        let machine = machines
+            .iter()
+            .find(|m| m.nom == nom)
+            .ok_or_else(|| format!("{nom} n'est pas dans le lab."))?;
+        if machine.sorte == Sorte::Switch && machine.svi.is_empty() {
             return Err(format!(
-                "Deux réseaux séparés utilisent {plage} : donne une autre plage à l'un des deux."
+                "Un switch sans svi n'a ni passerelle ni route : retire celles de {nom}."
             ));
         }
-        vues.push(*plage);
-    }
-    Ok(prises
-        .iter()
-        .enumerate()
-        .map(|(r, prise)| {
-            let groupe = chef(&mut parent, r);
-            (prise.clone(), plages.get(&groupe).map(|(plage, _)| *plage))
-        })
-        .collect())
-}
-
-/// Une passerelle doit être l'adresse d'un routeur branché dans un réseau
-/// de la machine.
-fn passerelle_valide(
-    machines: &[Machine],
-    reseaux: &HashMap<Prise, Option<Adresse>>,
-    nom: &str,
-    texte: &str,
-    quoi: &str,
-) -> Result<Ipv4Addr, String> {
-    let ip: Ipv4Addr = texte
-        .parse()
-        .map_err(|_| format!("{quoi} de {nom}, {texte}, n'est pas une adresse IPv4."))?;
-    let machine = machines
-        .iter()
-        .find(|m| m.nom == nom)
-        .ok_or_else(|| format!("{nom} n'est pas dans le lab."))?;
-    if machine.sorte == Sorte::Switch {
-        return Err(format!(
-            "Un switch n'a ni passerelle ni route : retire celles de {nom}."
-        ));
-    }
-    let plage = machine
-        .interfaces
-        .iter()
-        .filter_map(|i| {
-            let a = Adresse::lire(i.adresse.as_deref()?)?;
-            a.contient(ip).then_some((i, a))
-        })
-        .next();
-    let Some((interface, adresse)) = plage else {
-        return Err(format!(
-            "{quoi} de {nom}, {ip}, n'est dans aucun de ses réseaux."
-        ));
-    };
-    if adresse.ip == ip {
-        return Err(format!("{nom} ne peut pas être sa propre passerelle."));
-    }
-    let reseau = reseaux
-        .get(&(nom.to_string(), interface.nom.clone()))
-        .copied()
-        .flatten();
-    let proprietaire = machines.iter().find_map(|m| {
-        m.interfaces
+        let tous = points(machines);
+        let mien = tous
             .iter()
-            .find(|i| {
-                i.adresse
-                    .as_deref()
-                    .and_then(Adresse::lire)
-                    .is_some_and(|a| a.ip == ip)
-            })
-            .map(|i| (m, i))
-    });
-    let Some((routeur, sa_prise)) = proprietaire else {
-        return Err(format!(
-            "{quoi} de {nom}, {ip}, n'est l'adresse d'aucune machine du lab."
-        ));
-    };
-    if routeur.sorte != Sorte::Routeur {
-        return Err(format!(
-            "{quoi} de {nom} est {}, qui n'est pas un routeur.",
-            routeur.nom
-        ));
+            .find(|p| p.machine.nom == nom && p.adresse.contient(ip))
+            .ok_or_else(|| format!("{quoi} de {nom}, {ip}, n'est dans aucun de ses réseaux."))?;
+        if mien.adresse.ip == ip {
+            return Err(format!("{nom} ne peut pas être sa propre passerelle."));
+        }
+        let proprietaire = tous
+            .iter()
+            .find(|p| p.adresse.ip == ip)
+            .ok_or_else(|| {
+                format!("{quoi} de {nom}, {ip}, n'est l'adresse d'aucune machine du lab.")
+            })?;
+        let route = proprietaire.machine.sorte == Sorte::Routeur
+            || (proprietaire.machine.sorte == Sorte::Switch && !proprietaire.machine.svi.is_empty());
+        if !route {
+            return Err(format!(
+                "{quoi} de {nom} est {}, qui ne route pas : il faut un routeur, ou un switch de \
+                 niveau 3 avec des svi.",
+                proprietaire.machine.nom
+            ));
+        }
+        let (mien, sien) = (mien.lieu.clone(), proprietaire.lieu.clone());
+        let nom_proprietaire = proprietaire.machine.nom.clone();
+        if self.groupe(&mien) != self.groupe(&sien) {
+            return Err(format!(
+                "{quoi} de {nom} est {nom_proprietaire}, qui n'est pas branché dans son réseau."
+            ));
+        }
+        Ok((ip, mien))
     }
-    let son_reseau = reseaux
-        .get(&(routeur.nom.clone(), sa_prise.nom.clone()))
-        .copied()
-        .flatten();
-    if son_reseau != reseau {
-        return Err(format!(
-            "{quoi} de {nom} est {}, qui n'est pas branché dans son réseau.",
-            routeur.nom
-        ));
+
+    /// Le réseau écrit sur un câble : seulement s'il n'en porte qu'un, sans
+    /// VLAN. Dans un lab avec des VLAN, la légende du schéma les dit.
+    fn etiquette(&mut self, machines: &[Machine], cable: &Cable, vlans: bool) -> Option<String> {
+        let trouver = |bout: &Bout| {
+            let machine = machines.iter().find(|m| m.nom == bout.machine)?;
+            let interface = machine.interfaces.iter().find(|i| i.nom == bout.interface)?;
+            Some((machine, interface))
+        };
+        let ((ma, ia), (mb, ib)) = (trouver(&cable.de)?, trouver(&cable.vers)?);
+        let simple = |i: &Interface| i.vlan.is_none() && i.sous_interfaces.is_empty();
+        let switch = ma.sorte == Sorte::Switch || mb.sorte == Sorte::Switch;
+        if !simple(ia) || !simple(ib) || (vlans && switch) {
+            return None;
+        }
+        let lieu = if ma.sorte != Sorte::Switch {
+            Lieu::Interface(ma.nom.clone(), ia.nom.clone())
+        } else if mb.sorte != Sorte::Switch {
+            Lieu::Interface(mb.nom.clone(), ib.nom.clone())
+        } else {
+            Lieu::Vlan(ma.nom.clone(), VLAN_PAR_DEFAUT)
+        };
+        self.reseau(&lieu).map(|r| r.to_string())
     }
-    Ok(ip)
+
+    /// Chaque VLAN du lab et son réseau, pour la légende du schéma.
+    fn legende(&mut self, machines: &[Machine]) -> Vec<VlanDuLab> {
+        let vlans = vlans_utilises(machines);
+        if vlans.is_empty() {
+            return Vec::new();
+        }
+        let switchs: Vec<String> = machines
+            .iter()
+            .filter(|m| m.sorte == Sorte::Switch)
+            .map(|m| m.nom.clone())
+            .collect();
+        let mut legende = Vec::new();
+        for id in vlans.iter().copied().chain(
+            (!vlans.contains(&VLAN_PAR_DEFAUT))
+                .then_some(VLAN_PAR_DEFAUT),
+        ) {
+            let reseau = switchs
+                .iter()
+                .find_map(|s| self.reseau(&Lieu::Vlan(s.clone(), id)));
+            // Le VLAN 1 n'entre dans la légende que s'il porte des adresses.
+            if id == VLAN_PAR_DEFAUT && !vlans.contains(&id) && reseau.is_none() {
+                continue;
+            }
+            legende.push(VlanDuLab {
+                id,
+                reseau: reseau.map(|r| r.to_string()),
+            });
+        }
+        legende.sort_by_key(|v| v.id);
+        legende
+    }
 }
 
 fn arrondi(valeur: f64) -> f64 {
@@ -641,7 +1131,7 @@ mod tests {
             nom: nom.into(),
             sorte: sorte.into(),
             passerelle: passerelle.map(str::to_string),
-            routes: Vec::new(),
+            ..MachineProposee::default()
         }
     }
 
@@ -655,10 +1145,12 @@ mod tests {
             de: BoutPropose {
                 machine: de.into(),
                 adresse: adresse_de.map(str::to_string),
+                ..BoutPropose::default()
             },
             vers: BoutPropose {
                 machine: vers.into(),
                 adresse: adresse_vers.map(str::to_string),
+                ..BoutPropose::default()
             },
         }
     }
@@ -726,7 +1218,10 @@ mod tests {
         assert_eq!(pc1.interfaces[0].passerelle.as_deref(), Some("10.0.1.1"));
         assert!(!pc1.transfere);
         assert_eq!(lab.cables[2].de.interface, "eth0");
-        assert_eq!(lab.cables[2].vers.interface, "eth1");
+        assert_eq!(lab.cables[2].vers.interface, "swp1");
+        assert_eq!(lab.cables[0].vers.interface, "swp25");
+        assert_eq!(sw1.ports, Some(24));
+        assert!(lab.vlans.is_empty());
         assert_eq!(lab.cables[2].reseau.as_deref(), Some("10.0.1.0/24"));
         assert_eq!(lab.cables[1].reseau.as_deref(), Some("10.0.2.0/24"));
     }
@@ -828,7 +1323,7 @@ mod tests {
 
         let mut p = deux_reseaux();
         p.cables[0].vers.adresse = Some("10.0.1.2/24".into());
-        assert!(refus(&p).contains("Un switch n'a pas d'adresse"));
+        assert!(refus(&p).contains("Un port de switch n'a pas d'adresse"));
 
         let mut p = deux_reseaux();
         p.cables[3].de.adresse = Some("10.0.9.11/24".into());
@@ -844,7 +1339,7 @@ mod tests {
 
         let mut p = deux_reseaux();
         p.machines[3].passerelle = Some("10.0.1.11".into());
-        assert!(refus(&p).contains("qui n'est pas un routeur"));
+        assert!(refus(&p).contains("qui ne route pas"));
 
         let mut p = deux_reseaux();
         p.machines[3].passerelle = Some("10.0.2.1".into());
@@ -933,5 +1428,337 @@ mod tests {
         let lab = construire(&proposition).unwrap();
         assert_eq!(lab.cables[0].reseau.as_deref(), Some("192.168.1.0/24"));
         assert_eq!(lab.machines[0].x, 50.0);
+    }
+
+    fn bout(machine: &str) -> BoutPropose {
+        BoutPropose {
+            machine: machine.into(),
+            ..BoutPropose::default()
+        }
+    }
+
+    fn poste(machine: &str, adresse: &str) -> BoutPropose {
+        BoutPropose {
+            adresse: Some(adresse.into()),
+            ..bout(machine)
+        }
+    }
+
+    fn acces(switch: &str, vlan: u16) -> BoutPropose {
+        BoutPropose {
+            vlan: Some(vlan),
+            ..bout(switch)
+        }
+    }
+
+    fn trunk(switch: &str, vlans: &[u16]) -> BoutPropose {
+        BoutPropose {
+            vlans: vlans.to_vec(),
+            ..bout(switch)
+        }
+    }
+
+    fn dans(vlan: u16, adresse: &str) -> SurVlan {
+        SurVlan {
+            vlan,
+            adresse: adresse.into(),
+            passerelle: None,
+        }
+    }
+
+    fn relie(de: BoutPropose, vers: BoutPropose) -> CablePropose {
+        CablePropose { de, vers }
+    }
+
+    /// Le lab de la maquette : un routeur sur un trunk, deux switchs reliés
+    /// deux fois, et deux VLAN qui passent par les deux.
+    fn deux_vlan() -> Proposition {
+        Proposition {
+            nom: "Deux VLAN et deux switchs".into(),
+            machines: vec![
+                machine("r1", "routeur", None),
+                MachineProposee {
+                    priorite: Some(4096),
+                    ..machine("sw1", "switch", None)
+                },
+                machine("sw2", "switch", None),
+                machine("pc1", "poste", Some("10.0.10.1")),
+                machine("pc2", "poste", Some("10.0.20.1")),
+                machine("pc3", "poste", Some("10.0.10.1")),
+                machine("srv1", "serveur", Some("10.0.20.1")),
+            ],
+            cables: vec![
+                relie(
+                    BoutPropose {
+                        sous_interfaces: vec![dans(10, "10.0.10.1/24"), dans(20, "10.0.20.1/24")],
+                        ..bout("r1")
+                    },
+                    trunk("sw1", &[10, 20]),
+                ),
+                relie(trunk("sw1", &[20, 10]), trunk("sw2", &[10, 20])),
+                relie(trunk("sw1", &[10, 20]), trunk("sw2", &[10, 20])),
+                relie(poste("pc1", "10.0.10.10/24"), acces("sw1", 10)),
+                relie(poste("pc2", "10.0.20.10/24"), acces("sw1", 20)),
+                relie(poste("pc3", "10.0.10.11/24"), acces("sw2", 10)),
+                relie(poste("srv1", "10.0.20.20/24"), acces("sw2", 20)),
+            ],
+        }
+    }
+
+    /// Un switch de niveau 3 qui route lui-même entre ses VLAN.
+    fn switch_de_niveau_3() -> Proposition {
+        Proposition {
+            nom: "Un switch de niveau 3".into(),
+            machines: vec![
+                MachineProposee {
+                    ports: Some(8),
+                    svi: vec![dans(10, "10.0.10.1/24"), dans(20, "10.0.20.1/24")],
+                    ..machine("sw1", "switch", None)
+                },
+                machine("pc1", "poste", Some("10.0.10.1")),
+                machine("srv1", "serveur", Some("10.0.20.1")),
+            ],
+            cables: vec![
+                relie(poste("pc1", "10.0.10.10/24"), acces("sw1", 10)),
+                relie(poste("srv1", "10.0.20.10/24"), acces("sw1", 20)),
+            ],
+        }
+    }
+
+    fn trouver<'a>(lab: &'a Lab, nom: &str) -> &'a Machine {
+        lab.machines.iter().find(|m| m.nom == nom).unwrap()
+    }
+
+    #[test]
+    fn un_routeur_sur_un_trunk_route_entre_deux_vlan() {
+        let lab = construire(&deux_vlan()).unwrap();
+        let r1 = trouver(&lab, "r1");
+        assert!(r1.transfere);
+        assert_eq!(r1.interfaces[0].adresse, None);
+        let sous: Vec<String> = r1.interfaces[0]
+            .sous_interfaces
+            .iter()
+            .map(|s| s.nom(Some("eth0")))
+            .collect();
+        assert_eq!(sous, ["eth0.10", "eth0.20"]);
+
+        let sw1 = trouver(&lab, "sw1");
+        assert!(!sw1.transfere);
+        assert_eq!(sw1.priorite_stp, Some(4096));
+        let ports: Vec<&str> = sw1.interfaces.iter().map(|i| i.nom.as_str()).collect();
+        assert_eq!(ports, ["swp25", "swp26", "swp27", "swp1", "swp2"]);
+        let trunk = Some(VlanPort::Trunk { vlans: vec![10, 20] });
+        assert_eq!(sw1.interfaces[0].vlan, trunk);
+        assert_eq!(sw1.interfaces[1].vlan, trunk);
+        assert_eq!(sw1.interfaces[3].vlan, Some(VlanPort::Acces { vlan: 10 }));
+
+        let pc1 = trouver(&lab, "pc1");
+        assert_eq!(pc1.interfaces[0].passerelle.as_deref(), Some("10.0.10.1"));
+        assert!(lab.cables.iter().all(|c| c.reseau.is_none()));
+        assert_eq!(
+            lab.vlans,
+            vec![
+                VlanDuLab {
+                    id: 10,
+                    reseau: Some("10.0.10.0/24".into())
+                },
+                VlanDuLab {
+                    id: 20,
+                    reseau: Some("10.0.20.0/24".into())
+                },
+            ]
+        );
+        assert!(lab.a_des_vlan());
+        assert_eq!(construire(&en_proposition(&lab)).unwrap(), lab);
+    }
+
+    #[test]
+    fn un_switch_de_niveau_3_route_lui_meme() {
+        let lab = construire(&switch_de_niveau_3()).unwrap();
+        let sw1 = trouver(&lab, "sw1");
+        assert!(sw1.transfere);
+        assert_eq!(sw1.ports, Some(8));
+        assert_eq!(sw1.ports_sfp(), 0);
+        let srv1 = trouver(&lab, "srv1");
+        assert_eq!(srv1.interfaces[0].passerelle.as_deref(), Some("10.0.20.1"));
+        assert_eq!(lab.vlans.len(), 2);
+        assert_eq!(construire(&en_proposition(&lab)).unwrap(), lab);
+    }
+
+    #[test]
+    fn le_vlan_1_seul_n_est_pas_un_lab_a_vlan() {
+        let mut p = deux_reseaux();
+        p.cables[2].vers.vlan = Some(1);
+        let lab = construire(&p).unwrap();
+        assert!(!lab.a_des_vlan());
+        assert!(lab.vlans.is_empty());
+        assert_eq!(lab.cables[2].reseau.as_deref(), Some("10.0.1.0/24"));
+    }
+
+    #[test]
+    fn les_ports_se_choisissent_comme_sur_un_vrai_switch() {
+        let mut p = deux_vlan();
+        p.cables[3].vers.port = Some(24);
+        p.cables[4].vers.port = Some(1);
+        let lab = construire(&p).unwrap();
+        let ports: Vec<&str> = trouver(&lab, "sw1")
+            .interfaces
+            .iter()
+            .map(|i| i.nom.as_str())
+            .collect();
+        assert_eq!(ports, ["swp25", "swp26", "swp27", "swp24", "swp1"]);
+        let relu = en_proposition(&lab);
+        assert_eq!(relu.cables[3].vers.port, Some(24));
+        assert_eq!(relu.cables[3].vers.vlan, Some(10));
+        assert_eq!(relu.cables[1].de.vlans, [10, 20]);
+    }
+
+    #[test]
+    fn refuse_des_vlan_qui_ne_tourneraient_pas() {
+        let refuse = |changer: &dyn Fn(&mut Proposition), attendu: &str| {
+            let mut p = deux_vlan();
+            changer(&mut p);
+            let dit = refus(&p);
+            assert!(dit.contains(attendu), "{dit}");
+        };
+        refuse(
+            &|p| p.cables[1].vers = acces("sw2", 10),
+            "a un trunk d'un côté et un port d'accès de l'autre",
+        );
+        refuse(
+            &|p| {
+                p.cables[1].de = acces("sw1", 10);
+                p.cables[1].vers = acces("sw2", 20);
+            },
+            "n'a pas le même VLAN des deux côtés (10 et 20)",
+        );
+        refuse(
+            &|p| p.cables[1].vers = trunk("sw2", &[10]),
+            "ne porte pas les mêmes VLAN des deux côtés",
+        );
+        refuse(
+            &|p| p.cables[0].vers = trunk("sw1", &[10]),
+            "ne porte pas le VLAN 20",
+        );
+        refuse(
+            &|p| p.cables[3].de.port = Some(1),
+            "se donnent du côté du switch",
+        );
+        refuse(
+            &|p| p.cables[3].vers.vlan = Some(4095),
+            "le VLAN 4095 n'existe pas",
+        );
+        refuse(
+            &|p| p.cables[0].vers = trunk("sw1", &[1, 10, 20]),
+            "Le VLAN 1 passe déjà sans étiquette",
+        );
+        refuse(
+            &|p| p.cables[3].vers.vlans = vec![10],
+            "soit en accès (vlan), soit en trunk (vlans)",
+        );
+        refuse(
+            &|p| p.cables[3].vers.port = Some(29),
+            "n'a pas de port swp29 : ses ports vont de swp1 à swp28",
+        );
+        refuse(
+            &|p| {
+                p.cables[3].vers.port = Some(2);
+                p.cables[4].vers.port = Some(2);
+            },
+            "swp2 de sw1 a déjà un câble",
+        );
+        refuse(
+            &|p| p.machines[2].ports = Some(16),
+            "un switch a 8, 24 ou 48 ports en cuivre, pas 16",
+        );
+        refuse(
+            &|p| p.machines[1].priorite = Some(1000),
+            "se règle par pas de 4096",
+        );
+        refuse(
+            &|p| p.machines[0].svi = vec![dans(30, "10.0.30.1/24")],
+            "r1 n'est pas un switch",
+        );
+        refuse(
+            &|p| p.machines[2].passerelle = Some("10.0.10.1".into()),
+            "Un switch sans svi n'a ni passerelle ni route",
+        );
+        refuse(
+            &|p| p.machines[3].passerelle = Some("10.0.20.1".into()),
+            "n'est dans aucun de ses réseaux",
+        );
+        refuse(
+            &|p| p.cables[0].de.sous_interfaces.push(dans(10, "10.0.10.2/24")),
+            "a deux sous-interfaces eth0.10",
+        );
+    }
+
+    #[test]
+    fn deux_vlan_sont_deux_reseaux_separes() {
+        let mut p = switch_de_niveau_3();
+        p.machines.push(machine("pc2", "poste", None));
+        p.cables.push(relie(poste("pc2", "10.0.10.12/24"), acces("sw1", 30)));
+        let dit = refus(&p);
+        assert!(dit.contains("Deux réseaux séparés utilisent 10.0.10.0/24"), "{dit}");
+        assert!(dit.contains("Deux VLAN différents"), "{dit}");
+
+        let mut p = switch_de_niveau_3();
+        p.machines[0].svi.push(dans(10, "10.0.10.2/24"));
+        assert!(refus(&p).contains("a deux interfaces dans le VLAN 10"));
+    }
+
+    #[test]
+    fn une_sous_interface_attend_la_meme_en_face() {
+        let p = Proposition {
+            nom: "Deux routeurs".into(),
+            machines: vec![machine("r1", "routeur", None), machine("r2", "routeur", None)],
+            cables: vec![relie(
+                BoutPropose {
+                    sous_interfaces: vec![dans(10, "10.0.10.1/30")],
+                    ..bout("r1")
+                },
+                bout("r2"),
+            )],
+        };
+        assert!(refus(&p).contains("n'a personne en face"));
+    }
+
+    #[test]
+    fn retirer_un_routeur_garde_les_vlan_et_leur_legende() {
+        let lab = construire(&deux_vlan()).unwrap();
+        let sans_r1 = retirer(&lab, "r1");
+        assert!(trouver(&sans_r1, "pc1").interfaces[0].passerelle.is_none());
+        assert_eq!(trouver(&sans_r1, "sw1").interfaces.len(), 4);
+        assert_eq!(sans_r1.vlans, lab.vlans);
+        assert_eq!(construire(&en_proposition(&sans_r1)).unwrap(), sans_r1);
+
+        let sans_sw1 = retirer(&lab, "sw1");
+        assert!(trouver(&sans_sw1, "r1").interfaces.is_empty());
+        assert_eq!(sans_sw1.vlans.len(), 2);
+    }
+
+    #[test]
+    fn des_vlan_se_lisent_comme_l_ia_les_ecrit() {
+        let texte = r#"{
+            "nom": "Un switch de niveau 3",
+            "machines": [
+                {"nom": "sw1", "sorte": "switch", "ports": 8, "priorite": 4096,
+                 "svi": [{"vlan": 10, "adresse": "10.0.10.1/24"}]},
+                {"nom": "r1", "sorte": "routeur"},
+                {"nom": "pc1", "sorte": "poste", "passerelle": "10.0.10.1"}
+            ],
+            "cables": [
+                {"de": {"machine": "pc1", "adresse": "10.0.10.10/24"},
+                 "vers": {"machine": "sw1", "port": 3, "vlan": 10}},
+                {"de": {"machine": "r1", "sousInterfaces": [{"vlan": 10, "adresse": "10.0.10.254/24"}]},
+                 "vers": {"machine": "sw1", "vlans": [10]}}
+            ]
+        }"#;
+        let proposition: Proposition = serde_json::from_str(texte).unwrap();
+        let lab = construire(&proposition).unwrap();
+        assert_eq!(lab.cables[0].vers.interface, "swp3");
+        assert_eq!(lab.cables[1].vers.interface, "swp1");
+        let r1 = trouver(&lab, "r1");
+        assert_eq!(r1.interfaces[0].sous_interfaces[0].vlan, 10);
     }
 }

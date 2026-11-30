@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use super::memoire::Liste;
 use super::{Appel, Evenement};
-use crate::lab::{self, Lab, Marche};
+use crate::lab::{self, Lab, Marche, Sorte, VlanPort};
 use crate::pannes::Panne;
 use crate::proposition::{MACHINES_MAX, Proposition};
 
@@ -179,11 +179,29 @@ fn retenir() -> Outil {
 }
 
 fn proposer_un_lab() -> Outil {
+    let dans_un_vlan = |quoi: &str| {
+        json!({
+            "type": "array",
+            "description": quoi,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "vlan": {"type": "integer", "description": "De 1 à 4094"},
+                    "adresse": {"type": "string", "description": "Avec son masque, par exemple 10.0.10.1/24"},
+                },
+                "required": ["vlan", "adresse"],
+            },
+        })
+    };
     let bout = json!({
         "type": "object",
         "properties": {
             "machine": {"type": "string"},
-            "adresse": {"type": "string", "description": "L'adresse de ce bout du câble avec son masque, par exemple 10.0.1.10/24. Rien pour un switch."},
+            "adresse": {"type": "string", "description": "L'adresse de ce bout du câble avec son masque, par exemple 10.0.1.10/24. Rien pour un port de switch."},
+            "port": {"type": "integer", "description": "Sur un switch : le numéro du port, 1 pour swp1. Sans lui, l'app prend le premier libre : un SFP+ pour un switch ou un routeur en face, un port en cuivre sinon."},
+            "vlan": {"type": "integer", "description": "Sur un switch : le port est en accès dans ce VLAN. Sans vlan ni vlans, il est dans le VLAN 1."},
+            "vlans": {"type": "array", "items": {"type": "integer"}, "description": "Sur un switch : le port est un trunk 802.1Q qui porte ces VLAN avec leur étiquette. Le VLAN 1 y passe sans étiquette, c'est le VLAN natif : ne le mets pas dans la liste. Entre deux switchs, les deux bouts portent les mêmes VLAN."},
+            "sousInterfaces": dans_un_vlan("Sur un routeur relié à un trunk : une sous-interface par VLAN, eth0.10 par exemple, et son adresse. Le routeur route alors entre ces VLAN."),
         },
         "required": ["machine"],
     });
@@ -192,8 +210,9 @@ fn proposer_un_lab() -> Outil {
         description: format!(
             "Propose un lab à l'utilisateur, qui le verra en schéma avant de le lancer. L'app le \
              vérifie : un refus dit quoi corriger, et tu proposes à nouveau. Les interfaces se \
-             nomment toutes seules, eth0, eth1…, dans l'ordre des câbles. {MACHINES_MAX} machines \
-             au plus."
+             nomment toutes seules : eth0, eth1… dans l'ordre des câbles, et swp1, swp2… pour les \
+             ports d'un switch. Les switchs font STP 802.1D : deux liens entre deux switchs sont \
+             permis, STP en bloque un. {MACHINES_MAX} machines au plus."
         ),
         parametres: json!({
             "type": "object",
@@ -205,7 +224,7 @@ fn proposer_un_lab() -> Outil {
                     "properties": {
                         "nom": {"type": "string", "description": "Des minuscules, des chiffres et des tirets, 15 au plus : pc1, srv-web, r1, sw1"},
                         "sorte": {"type": "string", "enum": ["poste", "serveur", "routeur", "switch"]},
-                        "passerelle": {"type": "string", "description": "La passerelle par défaut : l'adresse d'un routeur branché dans son réseau, par exemple 10.0.1.1"},
+                        "passerelle": {"type": "string", "description": "La passerelle par défaut : l'adresse d'un routeur, ou d'un switch de niveau 3, branché dans son réseau, par exemple 10.0.1.1"},
                         "routes": {"type": "array", "items": {
                             "type": "object",
                             "properties": {
@@ -214,6 +233,9 @@ fn proposer_un_lab() -> Outil {
                             },
                             "required": ["destination", "passerelle"],
                         }},
+                        "ports": {"type": "integer", "enum": [8, 24, 48], "description": "Un switch : ses ports en cuivre à 1 Gb/s, 24 par défaut. À partir de 24, il a aussi 4 ports SFP+ à 10 Gb/s, swp25 à swp28 sur un 24 ports."},
+                        "priorite": {"type": "integer", "description": "Un switch : sa priorité STP, par pas de 4096, 32768 par défaut. La plus basse fait la racine."},
+                        "svi": dans_un_vlan("Un switch de niveau 3 : son adresse dans chaque VLAN qu'il route, l'interface vlan10 par exemple. Il route alors entre ces VLAN et sert de passerelle."),
                     },
                     "required": ["nom", "sorte"],
                 }},
@@ -228,9 +250,21 @@ fn proposer_un_lab() -> Outil {
     }
 }
 
+fn mode_du_port(vlan: Option<&VlanPort>) -> String {
+    match vlan {
+        Some(VlanPort::Acces { vlan }) => format!("accès VLAN {vlan}"),
+        Some(VlanPort::Trunk { vlans }) => format!(
+            "trunk {}",
+            vlans.iter().map(u16::to_string).collect::<Vec<_>>().join(" ")
+        ),
+        None => "VLAN 1".into(),
+    }
+}
+
 /// Le lab tel que l'IA le lit : ses machines, leur état et leurs câbles.
 pub fn description_du_lab(le_lab: &Lab) -> String {
     let etat = lab::etat(le_lab).ok();
+    let vlans = le_lab.a_des_vlan();
     let mut texte = format!("Lab « {} ».\n", le_lab.nom);
     for machine in &le_lab.machines {
         let marche = etat
@@ -242,18 +276,55 @@ pub fn description_du_lab(le_lab: &Lab) -> String {
             Some(Marche::Arretee) => "arrêtée",
             Some(Marche::Absente) | None => "pas encore créée",
         };
+        let switch = machine.sorte == Sorte::Switch;
+        let modele = if switch {
+            let sfp = match machine.ports_sfp() {
+                0 => String::new(),
+                n => format!(" et {n} SFP+"),
+            };
+            let priorite = machine
+                .priorite_stp
+                .map(|p| format!(", priorité STP {p}"))
+                .unwrap_or_default();
+            format!(", {} ports en cuivre{sfp}{priorite}", machine.ports_cuivre())
+        } else {
+            String::new()
+        };
         texte.push_str(&format!(
-            "- {} ({}), {dit}",
+            "- {} ({}{modele}), {dit}",
             machine.nom,
             machine.sorte.mot()
         ));
         for interface in &machine.interfaces {
+            if switch {
+                texte.push_str(&format!(", {}", interface.nom));
+                if vlans {
+                    texte.push_str(&format!(" {}", mode_du_port(interface.vlan.as_ref())));
+                }
+                continue;
+            }
             texte.push_str(&format!(
                 ", {} {}",
                 interface.nom,
                 interface.adresse.as_deref().unwrap_or("sans adresse")
             ));
             if let Some(passerelle) = &interface.passerelle {
+                texte.push_str(&format!(" passerelle {passerelle}"));
+            }
+            for sous in &interface.sous_interfaces {
+                texte.push_str(&format!(
+                    ", {} {}",
+                    sous.nom(Some(&interface.nom)),
+                    sous.adresse
+                ));
+                if let Some(passerelle) = &sous.passerelle {
+                    texte.push_str(&format!(" passerelle {passerelle}"));
+                }
+            }
+        }
+        for svi in &machine.svi {
+            texte.push_str(&format!(", {} {}", svi.nom(None), svi.adresse));
+            if let Some(passerelle) = &svi.passerelle {
                 texte.push_str(&format!(" passerelle {passerelle}"));
             }
         }
@@ -270,6 +341,16 @@ pub fn description_du_lab(le_lab: &Lab) -> String {
                 .reseau
                 .as_deref()
                 .map(|r| format!(", réseau {r}"))
+                .unwrap_or_default()
+        ));
+    }
+    for vlan in &le_lab.vlans {
+        texte.push_str(&format!(
+            "- VLAN {}{}\n",
+            vlan.id,
+            vlan.reseau
+                .as_deref()
+                .map(|r| format!(" : {r}"))
                 .unwrap_or_default()
         ));
     }

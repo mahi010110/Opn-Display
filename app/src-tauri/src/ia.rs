@@ -549,13 +549,17 @@ fn consigne_de_proposition() -> String {
          parles français, tu tutoies, sans emoji. L'utilisateur décrit un lab à construire : \
          propose-le avec l'outil proposer_un_lab. Il le verra en schéma avant de le lancer.\n\
          Pour l'instant, l'app fait tourner des postes, des serveurs et des routeurs Debian, et \
-         des switchs simples, sans VLAN. Pas encore de pare-feu, de Windows, d'accès à Internet \
-         ni de logiciel à installer : si la demande en a besoin, propose ce qui s'en approche et \
-         dis-le dans le commentaire.\n\
+         des switchs Linux avec des VLAN, des trunks 802.1Q et STP 802.1D. Pas encore de \
+         pare-feu, de Windows, d'accès à Internet, d'agrégation de liens, de RSTP ni de logiciel \
+         à installer : si la demande en a besoin, propose ce qui s'en approche et dis-le dans le \
+         commentaire.\n\
          Donne une adresse à chaque bout de câble, sauf côté switch, une passerelle aux postes et \
          aux serveurs, et des routes aux routeurs, pour que toutes les machines se joignent, sauf \
-         si l'utilisateur demande autre chose. Des noms courts : pc1, srv1, r1, sw1. \
-         {MACHINES_MAX} machines au plus.\n\
+         si l'utilisateur demande autre chose. Des réseaux séparés sur un même switch se font avec \
+         des VLAN, un réseau par VLAN. Pour router entre eux : un routeur sur un trunk, avec une \
+         sous-interface par VLAN, ou un switch de niveau 3 avec ses SVI. Si l'utilisateur ne dit \
+         pas lequel, choisis ce qui colle à sa demande et dis-le dans le commentaire. Des noms \
+         courts : pc1, srv1, r1, sw1. {MACHINES_MAX} machines au plus.\n\
          Si l'utilisateur demande un changement, propose le lab entier à nouveau. Une fois le lab \
          proposé, réponds seulement : proposé."
     )
@@ -571,8 +575,9 @@ fn consigne_d_invention(niveau: Difficulte) -> String {
         "L'utilisateur demande une panne inventée, de niveau {mot}. Regarde d'abord le lab avec \
          tes outils, puis pose la panne avec l'outil poser_une_panne. Elle doit être réaliste \
          pour un administrateur d'infrastructure, réparable depuis les terminaux du lab, et tenir \
-         après un redémarrage si possible. Ne coupe jamais l'accès aux machines. Une fois la \
-         panne posée, réponds seulement : prête."
+         après un redémarrage si possible. Sur un switch, elle peut toucher un VLAN, un trunk ou \
+         STP, dans les fichiers de /etc/systemd/network pour qu'elle tienne. Ne coupe jamais \
+         l'accès aux machines. Une fois la panne posée, réponds seulement : prête."
     )
 }
 

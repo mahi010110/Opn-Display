@@ -10,6 +10,7 @@ pub mod pannes;
 pub mod proposition;
 mod rapport;
 pub mod reseau;
+pub mod switch;
 pub mod sortie;
 mod systeme;
 pub mod terminal;

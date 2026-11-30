@@ -12,6 +12,7 @@ import type {
   EtatLab,
   EvenementIa,
   Facon,
+  FicheSwitch,
   Lab,
   ListeMemoire,
   Memoire,
@@ -58,6 +59,11 @@ export function ouvrirLab(id: string): Promise<EtatLab> {
 
 export function etatLab(id: string): Promise<EtatLab> {
   return invoke<EtatLab>('etat_lab', { id })
+}
+
+/** L'état STP et les VLAN des ports, lus dans les switchs qui tournent. */
+export function switchsDuLab(id: string): Promise<FicheSwitch[]> {
+  return invoke<FicheSwitch[]>('switchs_du_lab', { id })
 }
 
 export function lancerLab(id: string): Promise<EtatLab> {

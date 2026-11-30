@@ -514,3 +514,41 @@ Le nom des ports d'un switch sous Linux : la doc du noyau
 le port et le sous-port. `ip` refuse la barre oblique, même dans un nom de
 remplacement (altname) : « Gi1/0/1 » est refusé, « gi1-0-1 » est accepté
 (essayé ici).
+
+## 17. STP dans le lab
+
+Mesuré le 30 novembre 2026 dans l'environnement cloud, avec un vrai Incus
+et l'app : deux switchs reliés deux fois (swp25 et swp26 des deux côtés),
+sw1 de priorité 4096, un poste derrière chaque switch. Les minuteries sont
+celles de l'app : hello 2 s, âge maximal 6 s, retard 4 s.
+
+- Au lancement, les ports passent en écoute puis en apprentissage. Dix
+  secondes après, sw1 est la racine, sw2 transmet sur swp25 et bloque
+  swp26. Le ping passe d'un poste à l'autre.
+- Débrancher swp25 côté sw2 : swp26 passe en écoute, en apprentissage, puis
+  transmet. 17 pings perdus sur 40, à une demi-seconde d'écart : environ
+  8,5 s de coupure, deux fois le retard de 4 s. Avec les valeurs par défaut
+  (retard 15 s), ce serait 30 s.
+- Rebrancher swp25 : il reprend la main et swp26 se bloque à nouveau. Le
+  ping revient quelques secondes plus tard, le temps que les switchs
+  oublient les adresses MAC apprises pendant la panne.
+
+La racine se lit dans `/sys/class/net/br0/bridge/root_id`. `ip -d link show
+br0` d'iproute2 6.1 affiche l'identifiant du pont à la place de la racine :
+dans `ip/iplink_bridge.c`, la version 6.1.0 lit `IFLA_BR_BRIDGE_ID` pour
+`designated_root`, la 6.15.0 lit bien `IFLA_BR_ROOT_ID` (lu dans les sources
+d'iproute2).
+
+systemd-networkd, lu dans ses sources (version 257,
+`src/network/networkd-bridge-vlan.c`) : une section `[BridgeVLAN]` retire du
+port les VLAN qu'elle ne cite pas, et garde son VLAN natif (PVID) tant que
+`PVID=` n'est pas donné. Elle règle aussi le pont lui-même, ce qui sert aux
+interfaces des switchs de niveau 3. L'app écrit donc chaque port en entier :
+`PVID` et `EgressUntagged` pour le VLAN sans étiquette, une ligne `VLAN=`
+par VLAN d'un trunk.
+
+Ce noyau-là refuse un pont qui filtre les VLAN (`vlan_filtering 1` :
+« Operation not supported »). Un lab avec des VLAN y est refusé avant
+d'être posé, avec ce message : « Le noyau de ce PC ne filtre pas les VLAN
+dans un pont ». Le noyau de WSL2 sait le faire (partie 16) : les VLAN se
+mesureront sur le PC du mainteneur.

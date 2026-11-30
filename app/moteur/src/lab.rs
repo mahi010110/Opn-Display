@@ -39,13 +39,106 @@ impl Sorte {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Interface {
     pub nom: String,
     /// L'adresse posée au départ, avec son masque : « 10.0.1.10/24 ».
     pub adresse: Option<String>,
     pub passerelle: Option<String>,
+    /// Sur un port de switch : son VLAN d'accès, ou son trunk. Rien : le
+    /// VLAN 1, comme un switch neuf.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vlan: Option<VlanPort>,
+    /// Sur un routeur relié à un trunk : une sous-interface par VLAN, comme
+    /// eth0.10.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sous_interfaces: Vec<SurVlan>,
+}
+
+/// Le VLAN d'un port de switch. Un trunk porte ses VLAN avec leur étiquette
+/// 802.1Q, et le VLAN 1 sans étiquette, comme le VLAN natif d'un switch
+/// Cisco réglé par défaut.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", tag = "mode")]
+pub enum VlanPort {
+    Acces { vlan: u16 },
+    Trunk { vlans: Vec<u16> },
+}
+
+/// Le VLAN 1 : celui de tous les ports d'un switch neuf, et le VLAN natif
+/// d'un trunk.
+pub const VLAN_PAR_DEFAUT: u16 = 1;
+
+impl VlanPort {
+    /// Le VLAN des trames qui arrivent sans étiquette.
+    pub fn sans_etiquette(vlan: Option<&VlanPort>) -> u16 {
+        match vlan {
+            Some(VlanPort::Acces { vlan }) => *vlan,
+            Some(VlanPort::Trunk { .. }) | None => VLAN_PAR_DEFAUT,
+        }
+    }
+
+    /// Les VLAN qui passent avec leur étiquette.
+    pub fn etiquetes(vlan: Option<&VlanPort>) -> &[u16] {
+        match vlan {
+            Some(VlanPort::Trunk { vlans }) => vlans,
+            Some(VlanPort::Acces { .. }) | None => &[],
+        }
+    }
+}
+
+/// Une adresse dans un VLAN : la sous-interface d'un routeur (eth0.10), ou
+/// l'interface d'un switch de niveau 3 (vlan10).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SurVlan {
+    pub vlan: u16,
+    pub adresse: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passerelle: Option<String>,
+}
+
+impl SurVlan {
+    /// Le nom de l'interface : eth0.10 sur un routeur, vlan10 sur un switch.
+    pub fn nom(&self, parent: Option<&str>) -> String {
+        match parent {
+            Some(parent) => format!("{parent}.{}", self.vlan),
+            None => format!("vlan{}", self.vlan),
+        }
+    }
+}
+
+/// Un VLAN du lab et son réseau, pour la légende du schéma.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VlanDuLab {
+    pub id: u16,
+    pub reseau: Option<String>,
+}
+
+/// Un switch de 24 ou 48 ports a en plus quatre ports SFP+, pour relier les
+/// switchs et les routeurs, comme un vrai switch d'accès.
+pub const PORTS_SFP: u16 = 4;
+pub const MODELES_DE_SWITCH: [u16; 3] = [8, 24, 48];
+pub const PORTS_PAR_DEFAUT: u16 = 24;
+
+#[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub enum TypeDePort {
+    /// RJ45, 1 Gb/s.
+    Cuivre,
+    /// Un module SFP+, 10 Gb/s, pour la fibre ou un câble DAC.
+    Sfp,
+}
+
+/// Le nom d'un port de switch. Linux refuse la barre oblique de Gi1/0/1.
+pub fn nom_de_port(numero: u16) -> String {
+    format!("swp{numero}")
+}
+
+pub fn numero_de_port(nom: &str) -> Option<u16> {
+    nom.strip_prefix("swp")?.parse().ok()
 }
 
 /// Une route posée au départ : vers `destination`, passer par `passerelle`.
@@ -74,6 +167,36 @@ pub struct Machine {
     /// lancement.
     #[serde(default)]
     pub memoire_prevue: u64,
+    /// Un switch : son nombre de ports en cuivre, 8, 24 ou 48.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ports: Option<u16>,
+    /// Un switch de niveau 3 : son interface dans chaque VLAN qu'il route.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub svi: Vec<SurVlan>,
+    /// La priorité STP d'un switch : la plus basse fait la racine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priorite_stp: Option<u16>,
+}
+
+impl Machine {
+    pub fn ports_cuivre(&self) -> u16 {
+        self.ports.unwrap_or(PORTS_PAR_DEFAUT)
+    }
+
+    pub fn ports_sfp(&self) -> u16 {
+        if self.ports_cuivre() >= 24 { PORTS_SFP } else { 0 }
+    }
+
+    /// Le type d'un port de ce switch, ou rien s'il n'existe pas.
+    pub fn type_de_port(&self, numero: u16) -> Option<TypeDePort> {
+        let cuivre = self.ports_cuivre();
+        match numero {
+            0 => None,
+            n if n <= cuivre => Some(TypeDePort::Cuivre),
+            n if n <= cuivre + self.ports_sfp() => Some(TypeDePort::Sfp),
+            _ => None,
+        }
+    }
 }
 
 /// Ce que prend un conteneur Debian du lab à vide : 13 Mo mesurés
@@ -105,6 +228,22 @@ pub struct Lab {
     pub cables: Vec<Cable>,
     /// Il entre dans le nom des câbles, qui doit tenir en 15 caractères.
     pub numero: u8,
+    /// Ses VLAN et leur réseau. Vide pour un lab sans VLAN.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vlans: Vec<VlanDuLab>,
+}
+
+impl Lab {
+    /// Un lab avec des VLAN : ses switchs filtrent les VLAN. Sans VLAN, ils
+    /// restent de simples ponts, qui tournent même sur un noyau sans 802.1Q.
+    pub fn a_des_vlan(&self) -> bool {
+        self.machines.iter().any(|m| {
+            !m.svi.is_empty()
+                || m.interfaces
+                    .iter()
+                    .any(|i| i.vlan.is_some() || !i.sous_interfaces.is_empty())
+        })
+    }
 }
 
 fn interface(nom: &str, adresse: &str, passerelle: Option<&str>) -> Interface {
@@ -112,6 +251,7 @@ fn interface(nom: &str, adresse: &str, passerelle: Option<&str>) -> Interface {
         nom: nom.into(),
         adresse: Some(adresse.into()),
         passerelle: passerelle.map(str::to_string),
+        ..Interface::default()
     }
 }
 
@@ -139,6 +279,9 @@ pub fn premier_lab() -> Lab {
                 routes: Vec::new(),
                 transfere: false,
                 memoire_prevue: MEMOIRE_CONTENEUR,
+                ports: None,
+                svi: Vec::new(),
+                priorite_stp: None,
             },
             Machine {
                 nom: "routeur".into(),
@@ -152,6 +295,9 @@ pub fn premier_lab() -> Lab {
                 routes: Vec::new(),
                 transfere: true,
                 memoire_prevue: MEMOIRE_CONTENEUR,
+                ports: None,
+                svi: Vec::new(),
+                priorite_stp: None,
             },
             Machine {
                 nom: "pc2".into(),
@@ -162,6 +308,9 @@ pub fn premier_lab() -> Lab {
                 routes: Vec::new(),
                 transfere: false,
                 memoire_prevue: MEMOIRE_CONTENEUR,
+                ports: None,
+                svi: Vec::new(),
+                priorite_stp: None,
             },
         ],
         cables: vec![
@@ -176,6 +325,7 @@ pub fn premier_lab() -> Lab {
                 reseau: Some("10.0.2.0/24".into()),
             },
         ],
+        vlans: Vec::new(),
     }
 }
 
@@ -300,26 +450,34 @@ pub(crate) fn bout_branche(lab: &Lab, machine: &str, interface: &str) -> Option<
 
 const ENTETE: &str = "# Posé par Opn-Display au départ du lab. Tu peux le changer.\n";
 
-/// Le réglage réseau d'une interface, pour systemd-networkd, qui règle le
-/// réseau dans l'image Debian d'Incus. Les routes de la machine vont dans
-/// l'interface du réseau où se trouve leur passerelle.
-pub(crate) fn reglage_reseau(machine: &Machine, interface: &Interface) -> Option<String> {
-    if machine.sorte == Sorte::Switch {
-        return Some(format!(
-            "{ENTETE}[Match]\nName={}\n\n[Link]\nRequiredForOnline=no\n\n[Network]\nBridge={PONT}\n",
-            interface.nom
-        ));
-    }
-    let adresse = interface.adresse.as_ref()?;
-    let mut texte = format!(
-        "{ENTETE}[Match]\nName={}\n\n\
-         [Link]\nRequiredForOnline=no\n\n\
-         [Network]\nConfigureWithoutCarrier=yes\nAddress={adresse}\n",
-        interface.nom
-    );
-    if let Some(passerelle) = &interface.passerelle {
+/// Le pont d'un switch : tous ses ports y entrent.
+pub(crate) const PONT: &str = "br0";
+
+/// Les minuteries de STP, au plus court que permet 802.1D :
+/// 2 × (retard − 1) ≥ âge maximal ≥ 2 × (hello + 1). Par défaut, 2, 20 et
+/// 15 s : un port attendrait 30 s avant de transmettre.
+pub const STP_HELLO: u16 = 2;
+pub const STP_AGE_MAX: u16 = 6;
+pub const STP_RETARD: u16 = 4;
+const _: () = assert!(2 * (STP_RETARD - 1) >= STP_AGE_MAX && STP_AGE_MAX >= 2 * (STP_HELLO + 1));
+
+/// Un fichier de systemd-networkd, qui règle le réseau dans l'image Debian
+/// d'Incus, et ce qu'il contient. Rien : le fichier part de l'image.
+pub(crate) type FichierReseau = (String, Option<String>);
+
+fn lien(nom: &str) -> String {
+    format!("{ENTETE}[Match]\nName={nom}\n\n[Link]\nRequiredForOnline=no\n\n[Network]\n")
+}
+
+fn adresse(texte: &mut String, adresse: &str, passerelle: Option<&str>) {
+    texte.push_str(&format!("ConfigureWithoutCarrier=yes\nAddress={adresse}\n"));
+    if let Some(passerelle) = passerelle {
         texte.push_str(&format!("Gateway={passerelle}\n"));
     }
+}
+
+/// Les routes de la machine dont la passerelle est dans ce réseau.
+fn routes(texte: &mut String, machine: &Machine, adresse: &str) {
     for route in &machine.routes {
         if crate::reseau::dans_le_reseau(&route.passerelle, adresse) {
             texte.push_str(&format!(
@@ -328,26 +486,108 @@ pub(crate) fn reglage_reseau(machine: &Machine, interface: &Interface) -> Option
             ));
         }
     }
-    Some(texte)
 }
 
-/// Le pont d'un switch : tous ses ports y entrent.
-const PONT: &str = "br0";
+fn interface_vlan(nom: &str, vlan: u16) -> String {
+    format!("{ENTETE}[NetDev]\nName={nom}\nKind=vlan\n\n[VLAN]\nId={vlan}\n")
+}
 
-fn reglages_du_pont() -> [(&'static str, String); 2] {
-    [
-        (
-            "br0.netdev",
-            format!("{ENTETE}[NetDev]\nName={PONT}\nKind=bridge\n"),
-        ),
-        (
-            "br0.network",
-            format!(
-                "{ENTETE}[Match]\nName={PONT}\n\n[Link]\nRequiredForOnline=no\n\n\
-                 [Network]\nConfigureWithoutCarrier=yes\nLinkLocalAddressing=no\n"
-            ),
-        ),
-    ]
+/// Une adresse dans un VLAN : la sous-interface d'un routeur, ou le svi
+/// d'un switch.
+fn dans_un_vlan(fichiers: &mut Vec<FichierReseau>, machine: &Machine, nom: &str, sur: &SurVlan) {
+    fichiers.push((format!("{nom}.netdev"), Some(interface_vlan(nom, sur.vlan))));
+    let mut texte = lien(nom);
+    adresse(&mut texte, &sur.adresse, sur.passerelle.as_deref());
+    routes(&mut texte, machine, &sur.adresse);
+    fichiers.push((format!("{nom}.network"), Some(texte)));
+}
+
+/// Les VLAN d'un port de switch, comme `bridge vlan` les pose. Un trunk
+/// garde le VLAN 1 sans étiquette, le VLAN natif de 802.1Q.
+fn vlans_du_port(vlan: Option<&VlanPort>) -> String {
+    let natif = VlanPort::sans_etiquette(vlan);
+    let mut texte = format!("\n[BridgeVLAN]\nPVID={natif}\nEgressUntagged={natif}\n");
+    for etiquete in VlanPort::etiquetes(vlan) {
+        texte.push_str(&format!("VLAN={etiquete}\n"));
+    }
+    texte
+}
+
+fn reglages_du_switch(lab: &Lab, machine: &Machine) -> Vec<FichierReseau> {
+    let vlans = lab.a_des_vlan();
+    let mut fichiers = Vec::new();
+    for port in &machine.interfaces {
+        let mut texte = lien(&port.nom);
+        texte.push_str(&format!("Bridge={PONT}\n"));
+        if vlans {
+            texte.push_str(&vlans_du_port(port.vlan.as_ref()));
+        }
+        fichiers.push((format!("{}.network", port.nom), Some(texte)));
+    }
+
+    let mut pont = format!(
+        "{ENTETE}[NetDev]\nName={PONT}\nKind=bridge\n\n[Bridge]\nSTP=yes\n\
+         HelloTimeSec={STP_HELLO}\nMaxAgeSec={STP_AGE_MAX}\nForwardDelaySec={STP_RETARD}\n"
+    );
+    if let Some(priorite) = machine.priorite_stp {
+        pont.push_str(&format!("Priority={priorite}\n"));
+    }
+    if vlans {
+        pont.push_str("VLANFiltering=yes\n");
+    }
+    fichiers.push((format!("{PONT}.netdev"), Some(pont)));
+
+    let mut texte = lien(PONT);
+    texte.push_str("ConfigureWithoutCarrier=yes\nLinkLocalAddressing=no\n");
+    for svi in &machine.svi {
+        texte.push_str(&format!("VLAN={}\n", svi.nom(None)));
+    }
+    // Le pont lui-même n'entend que les VLAN où le switch a une adresse.
+    if !machine.svi.is_empty() {
+        texte.push_str("\n[BridgeVLAN]\nPVID=no\n");
+        for svi in &machine.svi {
+            texte.push_str(&format!("VLAN={}\n", svi.vlan));
+        }
+    }
+    fichiers.push((format!("{PONT}.network"), Some(texte)));
+    for svi in &machine.svi {
+        dans_un_vlan(&mut fichiers, machine, &svi.nom(None), svi);
+    }
+    fichiers
+}
+
+/// Les réglages réseau d'une machine. Les routes vont dans l'interface du
+/// réseau où se trouve leur passerelle.
+pub(crate) fn reglages_reseau(lab: &Lab, machine: &Machine) -> Vec<FichierReseau> {
+    if machine.sorte == Sorte::Switch {
+        return reglages_du_switch(lab, machine);
+    }
+    let mut fichiers = Vec::new();
+    for interface in &machine.interfaces {
+        let fichier = format!("{}.network", interface.nom);
+        if interface.adresse.is_none() && interface.sous_interfaces.is_empty() {
+            // L'image fait du DHCP sur eth0 : sur un câble du lab, ce serait
+            // du bruit que personne n'a demandé.
+            fichiers.push((fichier, None));
+            continue;
+        }
+        let mut texte = lien(&interface.nom);
+        match &interface.adresse {
+            Some(a) => adresse(&mut texte, a, interface.passerelle.as_deref()),
+            None => texte.push_str("ConfigureWithoutCarrier=yes\nLinkLocalAddressing=no\n"),
+        }
+        for sous in &interface.sous_interfaces {
+            texte.push_str(&format!("VLAN={}\n", sous.nom(Some(&interface.nom))));
+        }
+        if let Some(a) = &interface.adresse {
+            routes(&mut texte, machine, a);
+        }
+        fichiers.push((fichier, Some(texte)));
+        for sous in &interface.sous_interfaces {
+            dans_un_vlan(&mut fichiers, machine, &sous.nom(Some(&interface.nom)), sous);
+        }
+    }
+    fichiers
 }
 
 const TRANSFERT: &str = "# Posé par Opn-Display : cette machine fait passer les paquets \
@@ -457,6 +697,7 @@ fn demarrer(lab: &Lab, noms: &[&str], avance: &mut dyn FnMut(&str)) -> Result<Et
 /// Pose le projet, les câbles et les machines qui manquent. Rend les
 /// machines telles qu'elles étaient avant.
 fn preparer(lab: &Lab, avance: &mut dyn FnMut(&str)) -> Result<Vec<Instance>, String> {
+    preparer_le_noyau(lab)?;
     let projet = projet(lab);
     if !incus::projet_existe(&projet) {
         incus::creer_projet(&projet)?;
@@ -470,6 +711,71 @@ fn preparer(lab: &Lab, avance: &mut dyn FnMut(&str)) -> Result<Vec<Instance>, St
         }
     }
     Ok(presentes)
+}
+
+/// Ce que le noyau doit savoir faire pour ce lab. Une machine du lab ne
+/// peut pas charger un module elle-même : l'app le charge, puis essaie
+/// pour de vrai, parce qu'un module intégré au noyau ne se voit pas.
+fn preparer_le_noyau(lab: &Lab) -> Result<(), String> {
+    let switch = lab.machines.iter().any(|m| m.sorte == Sorte::Switch);
+    let interfaces_vlan = lab.machines.iter().any(|m| {
+        !m.svi.is_empty() || m.interfaces.iter().any(|i| !i.sous_interfaces.is_empty())
+    });
+    let mut modules = vec!["-a"];
+    if switch {
+        modules.push("bridge");
+    }
+    if interfaces_vlan {
+        modules.push("8021q");
+    }
+    if modules.len() == 1 {
+        return Ok(());
+    }
+    // Sans modprobe, ou dans un noyau sans modules, l'essai qui suit le dira.
+    let _ = systeme::lancer("modprobe", &modules);
+    if switch {
+        let mut creer = vec!["link", "add", ESSAI, "type", "bridge"];
+        if lab.a_des_vlan() {
+            creer.extend(["vlan_filtering", "1"]);
+        }
+        let refus = if lab.a_des_vlan() {
+            "Le noyau de ce PC ne filtre pas les VLAN dans un pont : les switchs de ce lab ne \
+             peuvent pas tourner."
+        } else {
+            "Le noyau de ce PC ne fait pas de pont : les switchs ne peuvent pas tourner."
+        };
+        essayer(&[&creer], refus)?;
+    }
+    if interfaces_vlan {
+        let peer = format!("{ESSAI}b");
+        essayer(
+            &[
+                &["link", "add", ESSAI, "type", "veth", "peer", "name", &peer],
+                &["link", "add", "link", ESSAI, "name", "od-essai.1", "type", "vlan", "id", "1"],
+            ],
+            "Le noyau de ce PC ne fait pas d'interface VLAN (module 8021q) : les sous-interfaces \
+             et les svi de ce lab ne peuvent pas tourner.",
+        )?;
+    }
+    Ok(())
+}
+
+const ESSAI: &str = "od-essai";
+
+/// Pose l'interface d'essai, puis la retire avec ce qui s'est posé dessus.
+fn essayer(commandes: &[&[&str]], refus: &str) -> Result<(), String> {
+    let _ = systeme::lancer("ip", &["link", "del", ESSAI]);
+    let essai = commandes
+        .iter()
+        .try_for_each(|args| systeme::lancer("ip", args).map(|_| ()));
+    let _ = systeme::lancer("ip", &["link", "del", ESSAI]);
+    essai.map_err(|e| {
+        if e.contains("Operation not permitted") {
+            "Pour poser les câbles, l'app doit tourner en root sous Linux, pour l'instant.".to_string()
+        } else {
+            format!("{refus} ({})", e.trim())
+        }
+    })
 }
 
 /// Arrête toutes les machines du lab, proprement, puis de force pour celles
@@ -631,23 +937,14 @@ fn creer_machine(lab: &Lab, machine: &Machine) -> Result<(), String> {
             ])
             .map_err(|e| format!("Le câble de {nom} ne se branche pas : {e}"))?;
         }
-        let fichier = format!("{nom}/etc/systemd/network/{}.network", interface.nom);
-        match reglage_reseau(machine, interface) {
-            Some(reglage) => ecrire(&projet, &fichier, &reglage)?,
-            // L'image fait du DHCP sur eth0 : sur un câble du lab, ce serait
-            // du bruit que personne n'a demandé.
+    }
+    for (fichier, contenu) in reglages_reseau(lab, machine) {
+        let fichier = format!("{nom}/etc/systemd/network/{fichier}");
+        match contenu {
+            Some(contenu) => ecrire(&projet, &fichier, &contenu)?,
             None => {
                 let _ = incus(&["file", "delete", &fichier, "--project", &projet]);
             }
-        }
-    }
-    if machine.sorte == Sorte::Switch {
-        for (fichier, contenu) in reglages_du_pont() {
-            ecrire(
-                &projet,
-                &format!("{nom}/etc/systemd/network/{fichier}"),
-                &contenu,
-            )?;
         }
     }
     if machine.transfere {
@@ -793,23 +1090,142 @@ mod tests {
         assert_eq!(bout_branche(&lab, "pc2", "eth1"), None);
     }
 
+    fn fichier<'a>(fichiers: &'a [FichierReseau], nom: &str) -> Option<&'a str> {
+        fichiers
+            .iter()
+            .find(|(f, _)| f == nom)
+            .unwrap_or_else(|| panic!("{nom} n'est pas réglé"))
+            .1
+            .as_deref()
+    }
+
     #[test]
     fn ecrit_le_reglage_reseau() {
-        let lab = premier_lab();
-        let (pc1, routeur) = (&lab.machines[0], &lab.machines[1]);
-        let reglage = reglage_reseau(pc1, &pc1.interfaces[0]).unwrap();
-        assert!(reglage.contains("Name=eth0\n"));
-        assert!(reglage.contains("Address=10.0.1.10/24\n"));
-        assert!(reglage.contains("Gateway=10.0.1.1\n"));
-        assert!(reglage.contains("RequiredForOnline=no\n"));
-        let reglage = reglage_reseau(routeur, &routeur.interfaces[1]).unwrap();
-        assert!(!reglage.contains("Gateway"));
-        let vide = Interface {
-            nom: "eth2".into(),
-            adresse: None,
+        let mut lab = premier_lab();
+        lab.machines[0].interfaces.push(Interface {
+            nom: "eth1".into(),
+            ..Interface::default()
+        });
+        let fichiers = reglages_reseau(&lab, &lab.machines[0]);
+        let eth0 = fichier(&fichiers, "eth0.network").unwrap();
+        assert!(eth0.contains("Name=eth0\n"));
+        assert!(eth0.contains("Address=10.0.1.10/24\n"));
+        assert!(eth0.contains("Gateway=10.0.1.1\n"));
+        assert!(eth0.contains("RequiredForOnline=no\n"));
+        assert_eq!(fichier(&fichiers, "eth1.network"), None);
+        let routeur = reglages_reseau(&lab, &lab.machines[1]);
+        assert!(!fichier(&routeur, "eth1.network").unwrap().contains("Gateway"));
+    }
+
+    #[test]
+    fn une_sous_interface_a_son_reglage_et_le_parent_la_porte() {
+        let mut lab = premier_lab();
+        let routeur = &mut lab.machines[1];
+        routeur.interfaces[0].adresse = None;
+        routeur.interfaces[0].sous_interfaces = vec![SurVlan {
+            vlan: 10,
+            adresse: "10.0.10.1/24".into(),
             passerelle: None,
-        };
-        assert_eq!(reglage_reseau(pc1, &vide), None);
+        }];
+        routeur.routes = vec![Route {
+            destination: "10.0.30.0/24".into(),
+            passerelle: "10.0.10.254".into(),
+        }];
+        let fichiers = reglages_reseau(&lab, &lab.machines[1]);
+        let eth0 = fichier(&fichiers, "eth0.network").unwrap();
+        assert!(eth0.contains("LinkLocalAddressing=no\nVLAN=eth0.10\n"));
+        assert!(!eth0.contains("Address="));
+        let netdev = fichier(&fichiers, "eth0.10.netdev").unwrap();
+        assert!(netdev.contains("Name=eth0.10\nKind=vlan\n\n[VLAN]\nId=10\n"));
+        let reseau = fichier(&fichiers, "eth0.10.network").unwrap();
+        assert!(reseau.contains("Address=10.0.10.1/24\n"));
+        assert!(reseau.contains("[Route]\nDestination=10.0.30.0/24\nGateway=10.0.10.254\n"));
+    }
+
+    fn switch(lab: &mut Lab) -> &mut Machine {
+        let mut sw = lab.machines[1].clone();
+        sw.nom = "sw1".into();
+        sw.sorte = Sorte::Switch;
+        sw.transfere = false;
+        sw.routes.clear();
+        sw.ports = Some(24);
+        sw.interfaces = vec![
+            Interface {
+                nom: "swp1".into(),
+                vlan: Some(VlanPort::Acces { vlan: 10 }),
+                ..Interface::default()
+            },
+            Interface {
+                nom: "swp25".into(),
+                vlan: Some(VlanPort::Trunk { vlans: vec![10, 20] }),
+                ..Interface::default()
+            },
+            Interface {
+                nom: "swp2".into(),
+                ..Interface::default()
+            },
+        ];
+        lab.machines.push(sw);
+        lab.machines.last_mut().unwrap()
+    }
+
+    #[test]
+    fn les_ports_d_un_switch_entrent_dans_son_pont_avec_stp() {
+        let mut lab = premier_lab();
+        let sw = switch(&mut lab);
+        for port in &mut sw.interfaces {
+            port.vlan = None;
+        }
+        sw.priorite_stp = Some(4096);
+        let sw = lab.machines.last().unwrap();
+        assert!(!lab.a_des_vlan());
+        let fichiers = reglages_reseau(&lab, sw);
+        let port = fichier(&fichiers, "swp1.network").unwrap();
+        assert!(port.contains("Name=swp1\n"));
+        assert!(port.contains("Bridge=br0\n"));
+        assert!(!port.contains("Address"));
+        assert!(!port.contains("[BridgeVLAN]"));
+        let pont = fichier(&fichiers, "br0.netdev").unwrap();
+        assert!(pont.contains("Kind=bridge\n\n[Bridge]\nSTP=yes\n"));
+        assert!(pont.contains("HelloTimeSec=2\nMaxAgeSec=6\nForwardDelaySec=4\n"));
+        assert!(pont.contains("Priority=4096\n"));
+        assert!(!pont.contains("VLANFiltering"));
+        assert!(fichier(&fichiers, "br0.network").unwrap().contains("Name=br0"));
+    }
+
+    #[test]
+    fn un_switch_a_vlan_filtre_ses_ports_comme_bridge_vlan() {
+        let mut lab = premier_lab();
+        let sw = switch(&mut lab);
+        sw.svi = vec![SurVlan {
+            vlan: 10,
+            adresse: "10.0.10.2/24".into(),
+            passerelle: Some("10.0.10.1".into()),
+        }];
+        let sw = lab.machines.last().unwrap();
+        let fichiers = reglages_reseau(&lab, sw);
+        assert!(fichier(&fichiers, "br0.netdev").unwrap().contains("VLANFiltering=yes\n"));
+        assert!(
+            fichier(&fichiers, "swp1.network")
+                .unwrap()
+                .contains("[BridgeVLAN]\nPVID=10\nEgressUntagged=10\n")
+        );
+        assert!(
+            fichier(&fichiers, "swp25.network")
+                .unwrap()
+                .contains("[BridgeVLAN]\nPVID=1\nEgressUntagged=1\nVLAN=10\nVLAN=20\n")
+        );
+        assert!(
+            fichier(&fichiers, "swp2.network")
+                .unwrap()
+                .contains("[BridgeVLAN]\nPVID=1\nEgressUntagged=1\n")
+        );
+        let pont = fichier(&fichiers, "br0.network").unwrap();
+        assert!(pont.contains("VLAN=vlan10\n"));
+        assert!(pont.contains("[BridgeVLAN]\nPVID=no\nVLAN=10\n"));
+        assert!(fichier(&fichiers, "vlan10.netdev").unwrap().contains("Id=10\n"));
+        let svi = fichier(&fichiers, "vlan10.network").unwrap();
+        assert!(svi.contains("Address=10.0.10.2/24\nGateway=10.0.10.1\n"));
     }
 
     #[test]
@@ -843,33 +1259,18 @@ mod tests {
 
     #[test]
     fn une_route_va_dans_le_reseau_de_sa_passerelle() {
-        let mut routeur = premier_lab().machines[1].clone();
-        routeur.routes = vec![Route {
+        let mut lab = premier_lab();
+        lab.machines[1].routes = vec![Route {
             destination: "10.0.3.0/24".into(),
             passerelle: "10.0.2.2".into(),
         }];
-        let eth0 = reglage_reseau(&routeur, &routeur.interfaces[0]).unwrap();
-        let eth1 = reglage_reseau(&routeur, &routeur.interfaces[1]).unwrap();
-        assert!(!eth0.contains("[Route]"));
-        assert!(eth1.contains("[Route]\nDestination=10.0.3.0/24\nGateway=10.0.2.2\n"));
-    }
-
-    #[test]
-    fn les_ports_d_un_switch_entrent_dans_son_pont() {
-        let mut switch = premier_lab().machines[1].clone();
-        switch.sorte = Sorte::Switch;
-        let port = Interface {
-            nom: "eth3".into(),
-            adresse: None,
-            passerelle: None,
-        };
-        let reglage = reglage_reseau(&switch, &port).unwrap();
-        assert!(reglage.contains("Name=eth3\n"));
-        assert!(reglage.contains("Bridge=br0\n"));
-        assert!(!reglage.contains("Address"));
-        let [netdev, reseau] = reglages_du_pont();
-        assert!(netdev.1.contains("Kind=bridge"));
-        assert!(reseau.1.contains("Name=br0"));
+        let fichiers = reglages_reseau(&lab, &lab.machines[1]);
+        assert!(!fichier(&fichiers, "eth0.network").unwrap().contains("[Route]"));
+        assert!(
+            fichier(&fichiers, "eth1.network")
+                .unwrap()
+                .contains("[Route]\nDestination=10.0.3.0/24\nGateway=10.0.2.2\n")
+        );
     }
 
     #[test]

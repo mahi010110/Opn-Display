@@ -14,6 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use moteur::Rapport;
 use moteur::installation::{self, Options};
 use moteur::lab::{self, EtatLab, Lab};
+use moteur::switch;
 use moteur::terminal::Terminal;
 use moteur::veille::{self, Veille};
 use tauri::ipc::{Channel, InvokeResponseBody};
@@ -232,6 +233,12 @@ async fn ouvrir_lab(app: AppHandle, id: String) -> Result<EtatLab, String> {
 #[tauri::command]
 async fn etat_lab(app: AppHandle, id: String) -> Result<EtatLab, String> {
     a_cote(move || dater(&app, lab::etat(&un_lab(&app, &id)?))).await
+}
+
+/// Ce que les switchs du lab disent de leurs ports : STP et VLAN.
+#[tauri::command]
+async fn switchs_du_lab(app: AppHandle, id: String) -> Result<Vec<switch::FicheSwitch>, String> {
+    a_cote(move || switch::fiches(&un_lab(&app, &id)?)).await
 }
 
 #[tauri::command]
@@ -478,6 +485,7 @@ fn main() {
             etat_labs,
             ouvrir_lab,
             etat_lab,
+            switchs_du_lab,
             lancer_lab,
             arreter_lab,
             demarrer_machine,

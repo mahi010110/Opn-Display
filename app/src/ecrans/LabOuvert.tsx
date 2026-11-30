@@ -1,9 +1,11 @@
-import { useCallback, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
-import type { EtatIa, EtatLab, Marche, Niveau, Rapport, VuePanne } from '../types'
+import { switchsDuLab } from '../pont'
+import type { EtatIa, EtatLab, EtatStp, FicheSwitch as Fiche, Marche, Niveau, Rapport, VuePanne } from '../types'
 import { Console } from '../ui/Console'
 import type { Gestes } from '../ui/Coque'
 import { Dialogue } from '../ui/Dialogue'
+import { FicheSwitch } from '../ui/FicheSwitch'
 import { Jauge, texteMemoire } from '../ui/Jauge'
 import { PanneauIa } from '../ui/PanneauIa'
 import { resumeIa } from '../ui/reglageIa'
@@ -40,10 +42,63 @@ export function LabOuvert(props: {
   const limiteGo = props.rapport.memoire.wslGo ?? props.rapport.memoire.totaleGo
   const occupe = props.occupe !== null
 
-  const choisir = (nom: string) => {
+  const ouvrirTerminal = (nom: string) => {
     setOnglets((avant) => (avant.includes(nom) ? avant : [...avant, nom]))
     setActif(nom)
   }
+
+  const [fiches, setFiches] = useState<Fiche[]>([])
+  const [ficheOuverte, setFicheOuverte] = useState<string | null>(null)
+  const fermerFiche = useCallback(() => setFicheOuverte(null), [])
+  const idLab = lab?.id
+  const aDesSwitchs = lab?.machines.some((m) => m.sorte === 'switch') ?? false
+  const switchsEnMarche = machines.filter(
+    (m) => m.marche === 'enMarche' && lab?.machines.some((l) => l.nom === m.nom && l.sorte === 'switch'),
+  ).length
+  const lecture = useRef(false)
+
+  // Les switchs disent l'état de leurs ports : STP change tout seul, sans
+  // que l'app ne le voie passer. Une lecture à la fois.
+  useEffect(() => {
+    if (!idLab || !aDesSwitchs) {
+      setFiches([])
+      return
+    }
+    let fini = false
+    const lire = () => {
+      if (lecture.current) return
+      lecture.current = true
+      switchsDuLab(idLab)
+        .then((lues) => {
+          if (!fini) setFiches(lues)
+        })
+        .catch(() => {})
+        .finally(() => {
+          lecture.current = false
+        })
+    }
+    lire()
+    if (switchsEnMarche === 0 || !props.visible) return () => void (fini = true)
+    const minuterie = window.setInterval(lire, 3000)
+    return () => {
+      fini = true
+      window.clearInterval(minuterie)
+    }
+  }, [idLab, aDesSwitchs, switchsEnMarche, props.visible])
+
+  const ports = useMemo(() => {
+    const etats = new Map<string, EtatStp>()
+    for (const fiche of fiches) {
+      for (const port of fiche.ports) if (port.stp) etats.set(`${fiche.nom}/${port.nom}`, port.stp)
+    }
+    return etats
+  }, [fiches])
+
+  const choisir = (nom: string) => {
+    if (lab?.machines.find((m) => m.nom === nom)?.sorte === 'switch') setFicheOuverte(nom)
+    else ouvrirTerminal(nom)
+  }
+  const fiche = fiches.find((f) => f.nom === ficheOuverte)
 
   const fermerOnglet = (nom: string) => {
     const reste = onglets.filter((n) => n !== nom)
@@ -88,7 +143,7 @@ export function LabOuvert(props: {
               <h2 className="oc-window__title">Schéma</h2>
             </header>
             <div className="oc-window__body oc-window__body--flush">
-              {lab && <Schema lab={lab} machines={machines} choisie={actif} onChoisir={choisir} />}
+              {lab && <Schema lab={lab} machines={machines} choisie={actif} onChoisir={choisir} ports={ports} />}
             </div>
           </section>
 
@@ -165,6 +220,18 @@ export function LabOuvert(props: {
           )
         )}
       </footer>
+
+      {fiche && (
+        <FicheSwitch
+          fiche={fiche}
+          aDesVlan={(lab?.vlans?.length ?? 0) > 0}
+          onFermer={fermerFiche}
+          onTerminal={() => {
+            setFicheOuverte(null)
+            ouvrirTerminal(fiche.nom)
+          }}
+        />
+      )}
 
       {question && (
         <Dialogue

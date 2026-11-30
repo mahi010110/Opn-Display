@@ -56,10 +56,23 @@ export interface Etape {
 
 export type Sorte = 'poste' | 'serveur' | 'routeur' | 'switch' | 'parFeu' | 'stockage'
 
+/** Un port de switch en accès dans un VLAN, ou un trunk 802.1Q. Sans lui, le
+ * VLAN 1. */
+export type VlanPort = { mode: 'acces'; vlan: number } | { mode: 'trunk'; vlans: number[] }
+
+/** Une adresse dans un VLAN : une sous-interface eth0.10, ou une SVI vlan10. */
+export interface SurVlan {
+  vlan: number
+  adresse: string
+  passerelle?: string | null
+}
+
 export interface Interface {
   nom: string
   adresse: string | null
   passerelle: string | null
+  vlan?: VlanPort
+  sousInterfaces?: SurVlan[]
 }
 
 export interface Route {
@@ -77,6 +90,10 @@ export interface MachineLab {
   transfere: boolean
   /** La mémoire qu'elle prendra, en octets, montrée avant le lancement. */
   memoirePrevue: number
+  /** Un switch : ses ports en cuivre, 8, 24 ou 48. */
+  ports?: number
+  svi?: SurVlan[]
+  prioriteStp?: number
 }
 
 export interface Bout {
@@ -90,12 +107,48 @@ export interface Cable {
   reseau: string | null
 }
 
+export interface VlanDuLab {
+  id: number
+  reseau: string | null
+}
+
 export interface Lab {
   id: string
   nom: string
   machines: MachineLab[]
   cables: Cable[]
   numero: number
+  vlans?: VlanDuLab[]
+}
+
+// Ce que les switchs disent de leurs ports (moteur/src/switch.rs).
+
+export type EtatStp = 'transmet' | 'bloque' | 'ecoute' | 'apprend' | 'desactive'
+
+export interface VlansDuPort {
+  natif: number | null
+  etiquetes: number[]
+}
+
+export interface PortDuSwitch {
+  nom: string
+  sfp: boolean
+  enFace: Bout | null
+  /** Rien : le pont ne filtre pas les VLAN, tout passe. */
+  vlans: VlansDuPort | null
+  /** Rien : le switch est arrêté. */
+  stp: EtatStp | null
+}
+
+export interface FicheSwitch {
+  nom: string
+  cuivre: number
+  sfp: number
+  enMarche: boolean
+  stp: boolean
+  filtrage: boolean
+  racine: string | null
+  ports: PortDuSwitch[]
 }
 
 /** Le lab que propose l'IA. Sans lab, elle a posé une question. */

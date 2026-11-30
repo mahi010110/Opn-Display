@@ -8,7 +8,12 @@ import { Schema } from '../ui/Schema'
 import { go } from '../ui/TonPc'
 
 /** Ce que l'app sait faire tourner à cette étape : des labs Debian. */
-const IDEES = ['Deux réseaux et un routeur', 'Un switch et trois postes', 'Trois routeurs en chaîne']
+const IDEES = [
+  'Deux réseaux et un routeur',
+  'Un switch et trois postes',
+  'Trois routeurs en chaîne',
+  'Deux VLAN et deux switchs',
+]
 
 /** Comme MACHINES_MAX dans moteur/src/proposition.rs. */
 const MACHINES_MAX = 12
@@ -21,7 +26,7 @@ const AJOUTS: { sorte: Sorte; nom: string; icone: string; demande: string }[] = 
 ]
 
 function systeme(machine: MachineLab): string {
-  return machine.sorte === 'switch' ? 'Switch' : 'Debian 13'
+  return machine.sorte === 'switch' ? `Switch ${machine.ports ?? 24} ports` : 'Debian 13'
 }
 
 /** Nouveau lab : on le décrit, l'IA le propose, on le lance. */
