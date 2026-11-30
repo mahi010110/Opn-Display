@@ -718,5 +718,10 @@ y tourner : ce noyau ne filtre pas les VLAN dans un pont. L'app le vérifie
 avant de lancer un lab, et le dit. Ils se vérifieront sur le PC du
 mainteneur, dont le noyau WSL2 sait le faire.
 
+Retenu par Claude en essayant la vraie app : un port sans lien (câble
+débranché, machine éteinte) a son lien en pointillé et un voyant éteint,
+comme la diode d'un vrai switch. Quand deux câbles relient les mêmes
+machines, chacun a sa ligne, et les noms de ses ports restent de son côté.
+
 Le mainteneur a demandé de tout envoyer sur main et d'écrire le README qui
 présente le projet.

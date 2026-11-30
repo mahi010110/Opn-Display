@@ -1679,6 +1679,7 @@ button.machine {
   height: 8px;
   transform: translate(-50%, -50%);
   border: 1px solid var(--border-strong);
+  background: var(--surface-field);
 }
 .feu--bloque {
   background: var(--status-warn);

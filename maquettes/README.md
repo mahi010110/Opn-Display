@@ -104,7 +104,8 @@ schéma »).
   couleur pour les VLAN : celles du matériel ont déjà un sens.
 - Un lien que STP a bloqué reste dessiné, en pointillé, avec un voyant ambre
   au port bloqué, comme la diode d'un vrai switch. Un port qui transmet ne
-  montre rien.
+  montre rien. Un port sans lien a un voyant éteint (ajouté en codant, le
+  30 novembre 2026).
 - Les ports s'appellent swp1, swp2… Un switch de 24 ports a 24 ports cuivre
   à 1 Gb/s et 4 ports SFP+ à 10 Gb/s, qui relient les switchs et le
   routeur, comme sur un vrai switch d'accès.

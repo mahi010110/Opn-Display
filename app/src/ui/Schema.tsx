@@ -220,11 +220,13 @@ function adresses(machine: MachineLab): string {
     .join(' · ')
 }
 
-/** Ce que dit le voyant d'un port qui ne transmet pas. */
+/** Ce que dit le voyant d'un port qui ne transmet pas. Sans lien, il est
+ * éteint, comme la diode d'un vrai switch. */
 const NE_TRANSMET_PAS: Partial<Record<EtatStp, string>> = {
   bloque: 'bloqué par STP',
   ecoute: 'STP écoute',
   apprend: 'STP apprend les adresses',
+  desactive: 'pas de lien',
 }
 
 /**
@@ -263,10 +265,11 @@ export function Schema(props: {
     </span>
   )
 
-  /** Ce que dit un bout de câble qui ne transmet pas, ou rien. */
+  /** Un bout de câble qui ne transmet pas : ce qu'en dit son voyant. */
   const arret = (machine: string, port: string) => {
     const etat = props.ports?.get(`${machine}/${port}`)
-    return etat ? NE_TRANSMET_PAS[etat] : undefined
+    const dit = etat && NE_TRANSMET_PAS[etat]
+    return dit ? { dit, eteint: etat === 'desactive' } : undefined
   }
   const bloques = lab.cables.map((cable) => [
     arret(cable.de.machine, cable.de.interface),
@@ -305,17 +308,17 @@ export function Schema(props: {
         )}
       {traces.flatMap((trace, i) =>
         trace.feux.flatMap((feu, j) => {
-          const dit = bloques[i][j]
-          if (!dit) return []
+          const voyant = bloques[i][j]
+          if (!voyant) return []
           const cable = lab.cables[i]
           const port = j === 0 ? cable.de.interface : cable.vers.interface
           return [
             <span
               key={`feu-${i}-${j}`}
-              className="feu feu--bloque"
+              className={voyant.eteint ? 'feu' : 'feu feu--bloque'}
               role="img"
-              aria-label={`${port}, ${dit}`}
-              title={`${port}, ${dit}`}
+              aria-label={`${port}, ${voyant.dit}`}
+              title={`${port}, ${voyant.dit}`}
               style={{ left: `${feu.x}%`, top: `${feu.y}%` }}
             ></span>,
           ]

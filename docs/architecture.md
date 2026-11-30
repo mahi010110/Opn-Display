@@ -458,9 +458,10 @@ L'étape 5, commencée le 23 novembre 2026 par les switchs et les VLAN :
   la racine (`/sys/class/net/br0/bridge`). L'écran la relit toutes les
   3 secondes tant que le lab tourne ;
 - le schéma montre la plage de chaque VLAN en haut à gauche, un lien qui ne
-  transmet pas en pointillé avec un voyant ambre au port, et les noms des
-  ports au survol d'un câble. Un clic sur un switch ouvre sa fiche, qui
-  mène à son terminal ;
+  transmet pas en pointillé avec un voyant au port (ambre pour STP, éteint
+  sans lien), et les noms des ports au survol d'un câble. Deux câbles entre
+  les mêmes machines ont chacun leur ligne. Un clic sur un switch ouvre sa
+  fiche, qui mène à son terminal ;
 - la consigne de l'IA dit ce que sont ces switchs, leurs commandes, les
   minuteries de STP, ce qui ne tourne pas encore (RSTP, MSTP), et lui
   demande de donner l'équivalent Cisco.
