@@ -261,4 +261,5 @@ tous les utilisateurs, et il donne les mesures qui manquent.
 
 - Opn-Display est un nom de travail. Le nom définitif est à choisir avant la
   version publique.
-- Le dépôt est privé. Le mainteneur décidera plus tard quand l'ouvrir.
+- Le dépôt est public sur GitHub (constaté le 30 novembre 2026). Sa licence
+  reste à choisir : sans elle, on peut lire le code, pas le reprendre.

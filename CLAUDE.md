@@ -137,8 +137,8 @@ Le produit :
   n'existent qu'en Docker. L'agent de l'IA est une boucle écrite à la main
   en Rust. Le reste de la pile se choisit à chaque étape, après mesure
   (`docs/architecture.md`, partie 5).
-- Le nom est un nom de travail. Le dépôt est privé, le mainteneur décidera
-  plus tard quand l'ouvrir.
+- Le nom est un nom de travail. Le dépôt est public sur GitHub (constaté le
+  30 novembre 2026), et le README présente le projet.
 
 Juillet 2027 :
 
